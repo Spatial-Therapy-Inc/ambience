@@ -26,10 +26,6 @@
 #define FADE_MS 2000                        // the sound fades out over this before Yay
 #define LEAVE_GRACE_US (500LL * 1000)       // ... and at most this long after the fade is due
 #define SLOP 16                             // px a finger may wander and still be a tap
-#define STEP_BTN 48                         // the − and + under the duration: a circle each
-#define STEP_BTN_Y 332                      // their centre line
-#define STEP_BTN_X 160                      // their centres: this far either side of the middle
-#define STEP_HIT 30                         // a touch this close to a button's centre presses it
 
 typedef enum { PAGE_BROWSE = 0, PAGE_PLAYING } page_t;
 
@@ -37,7 +33,6 @@ static bool s_english;
 static lv_obj_t *s_browse, *s_playing;
 static lv_obj_t *s_name_browse, *s_detail, *s_status;
 static lv_obj_t *s_img_browse, *s_img_playing;
-static lv_obj_t *s_btn_minus, *s_btn_plus;
 static yk_rim_t *s_rim;
 static yk_notice_line_t *s_notice;
 
@@ -65,7 +60,6 @@ static int s_rim_value = -1;
 
 static struct {
     bool active, moved, gestured, dialing;
-    int button;  // -1 or +1 when a − or + was pressed
     int x, y;
 } s_press;
 
@@ -151,6 +145,16 @@ static void show_playing_picture(void) {
 
 static void reload_library(void) {
     store_load_library(s_lib);
+    // Only the sounds whose audio is on the card can play: without a network a partial card leaves the rest out.
+    int kept = 0;
+    for (int i = 0; i < s_lib->count; i++) {
+        char path[160];
+        FILE *f = sound_file(i, LIB_PART_AUDIO, path, sizeof(path)) ? fopen(path, "rb") : NULL;
+        if (!f) continue;
+        fclose(f);
+        s_lib->sounds[kept++] = s_lib->sounds[i];
+    }
+    s_lib->count = kept;
     s_index = 0;
     char id[LIB_ID_MAX];
     if (store_last_sound(id, sizeof(id))) {
@@ -172,12 +176,12 @@ static void refresh_status(void) {
     const sync_phase_t phase = sync_phase();
     char text[sizeof(s_status_text)] = "";
     if (phase == SYNC_NO_STORAGE) {
-        snprintf(text, sizeof(text), "%s", T("读不到 TF 卡", "Can't read the TF card"));
+        snprintf(text, sizeof(text), "%s", T("读不到 TF 卡", "Can't read the SD card"));
     } else if (phase == SYNC_DOWNLOADING) {
         int done = 0, total = 0;
         sync_progress(&done, &total);
         snprintf(text, sizeof(text), s_english ? "Downloading %d of %d" : "正在下载 %d/%d", done, total);
-    } else if (phase == SYNC_FAILED || (phase == SYNC_DONE && sync_failures() > 0 && !s_lib->count)) {
+    } else if (!s_lib->count && (phase == SYNC_FAILED || (phase == SYNC_DONE && sync_failures() > 0))) {
         snprintf(text, sizeof(text), "%s", T("下载没成功", "Download failed"));
     } else if (phase == SYNC_DONE && !s_lib->count) {
         snprintf(text, sizeof(text), "%s", T("还没有声音", "No sounds yet"));
@@ -192,12 +196,9 @@ static void refresh(void) {
     const char *name = s_lib->count ? sound_name(&s_lib->sounds[s_index]) : "";
     lv_label_set_text(s_name_browse, name);
     char detail[64];
-    snprintf(detail, sizeof(detail), s_english ? "%d minutes · turn the rim" : "时长 %d 分钟 · 转动外圈调整",
+    snprintf(detail, sizeof(detail), s_english ? "Timer: %d min · Turn the dial to change" : "时长 %d 分钟 · 转动外圈调整",
              amb_duration_minutes(s_step));
     lv_label_set_text(s_detail, detail);
-    // A − or + that cannot go further is drawn faint.
-    lv_obj_set_style_border_color(s_btn_minus, lv_color_hex(s_step > 0 ? YK_INK2 : YK_INK3), 0);
-    lv_obj_set_style_border_color(s_btn_plus, lv_color_hex(s_step < AMB_DURATION_COUNT - 1 ? YK_INK2 : YK_INK3), 0);
     refresh_status();
 }
 
@@ -276,38 +277,6 @@ static void dial_to(int x, int y) {
     refresh();
 }
 
-/** A − or + on the browse page: one step, saved at once. */
-static void nudge_step(int delta) {
-    const int step = s_step + delta;
-    if (step < 0 || step >= AMB_DURATION_COUNT) return;
-    s_step = step;
-    store_save_duration(s_step);
-    refresh();
-}
-
-/** −1 or +1 when (x, y) is on the − or + under the duration, else 0. */
-static int step_button_at(int x, int y) {
-    if (abs(y - STEP_BTN_Y) > STEP_HIT) return 0;
-    if (abs(x - (YK_CX - STEP_BTN_X)) <= STEP_HIT) return -1;
-    if (abs(x - (YK_CX + STEP_BTN_X)) <= STEP_HIT) return 1;
-    return 0;
-}
-
-/** A round − or + on the browse page. Only drawn: the touch is read on the glass (see step_button_at). */
-static lv_obj_t *step_button(lv_obj_t *parent, int cx, const char *text) {
-    lv_obj_t *o = lv_obj_create(parent);
-    lv_obj_set_size(o, STEP_BTN, STEP_BTN);
-    lv_obj_set_pos(o, cx - STEP_BTN / 2, STEP_BTN_Y - STEP_BTN / 2);
-    lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(o, 2, 0);
-    lv_obj_set_style_pad_all(o, 0, 0);
-    lv_obj_set_clickable(o, false);
-    lv_obj_set_scrollable(o, false);
-    yk_ui_label(o, text, 0, (STEP_BTN - 27) / 2, STEP_BTN, YK_SIZE_HEADING, YK_INK);
-    return o;
-}
-
 static void on_tap(void) {
     if (s_page == PAGE_BROWSE) enter_playing();
     else back_to_browse();
@@ -327,9 +296,7 @@ static void on_touch(lv_event_t *e) {
         s_press.moved = s_press.gestured = false;
         s_press.x = pt.x;
         s_press.y = pt.y;
-        s_press.button = s_page == PAGE_BROWSE ? step_button_at(pt.x, pt.y) : 0;
-        if (s_press.button) nudge_step(s_press.button);
-        s_press.dialing = !s_press.button && s_page == PAGE_BROWSE && on_dial(pt.x, pt.y);
+        s_press.dialing = s_page == PAGE_BROWSE && on_dial(pt.x, pt.y);
         if (s_press.dialing) {
             s_dial_deg = rim_angle(pt.x, pt.y);  // the turn is counted from here
             s_dial_residue = 0;
@@ -341,7 +308,7 @@ static void on_touch(lv_event_t *e) {
         if (dx * dx + dy * dy > SLOP * SLOP) s_press.moved = true;
         if (s_press.dialing) dial_to(pt.x, pt.y);
     } else if (code == LV_EVENT_GESTURE) {
-        if (!s_press.active || s_press.dialing || s_press.button || s_sleeping) return;
+        if (!s_press.active || s_press.dialing || s_sleeping) return;
         const lv_dir_t dir = in ? lv_indev_get_gesture_dir(in) : LV_DIR_NONE;
         if (dir == LV_DIR_LEFT) change_sound(1);
         else if (dir == LV_DIR_RIGHT) change_sound(-1);
@@ -349,7 +316,6 @@ static void on_touch(lv_event_t *e) {
     } else if (code == LV_EVENT_RELEASED) {
         if (!s_press.active) return;
         s_press.active = false;
-        if (s_press.button) return;  // a − or + was pressed: it already moved
         if (s_press.dialing) {
             s_dial_until_us = now_us() + DIAL_SHOW_US;
             store_save_duration(s_step);
@@ -421,11 +387,7 @@ static void watch_sync(void) {
             reload_library();
             if (s_page == PAGE_BROWSE && !player_busy()) preview();
         }
-        if (phase == SYNC_NO_NET) {
-            yk_notice_show(s_notice, YK_NOTICE_OFFLINE, NULL, NULL, NULL, s_english);
-        } else {
-            yk_notice_show(s_notice, YK_NOTICE_NONE, NULL, NULL, NULL, s_english);
-        }
+        yk_notice_show(s_notice, YK_NOTICE_NONE, NULL, NULL, NULL, s_english);
         refresh();
     }
     if (phase == SYNC_DOWNLOADING) refresh_status();
@@ -497,8 +459,6 @@ void ui_build(lv_obj_t *screen, bool english) {
     s_detail = yk_ui_label(s_browse, "", 0, 336, 466, YK_SIZE_STATUS, YK_INK2);
     s_status = yk_ui_label(s_browse, "", 0, 366, 466, YK_SIZE_STATUS, YK_INK3);
     s_notice = yk_notice_create(s_browse, 372);
-    s_btn_minus = step_button(s_browse, YK_CX - STEP_BTN_X, "-");
-    s_btn_plus = step_button(s_browse, YK_CX + STEP_BTN_X, "+");
 
     // Playing: only the sound's picture over the whole glass, no words (the rim shows how much time is left).
     s_img_playing = lv_image_create(s_playing);

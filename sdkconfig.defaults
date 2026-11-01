@@ -51,3 +51,8 @@ CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # TF card (FAT): the sounds keep their ids as file names, longer than 8.3, so long file names are on (buffers on the heap).
 CONFIG_FATFS_LFN_HEAP=y
+# Wi-Fi buffers live in internal RAM (the radio's DMA needs it): the sounds are small files over one connection, so fewer
+# than the defaults. The static receive buffers and the TX cache go from 16 and 32 to 10 and 16, the block-ack window from 16 to 6.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
+CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_RX_BA_WIN=6

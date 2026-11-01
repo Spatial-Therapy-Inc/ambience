@@ -24,7 +24,6 @@
 #include "yaykit_speak.h"
 #include "yaykit_link.h"
 #include "yaykit_ui.h"
-#include "yaykit_wifi.h"
 
 #define APP_SLUG "ambience"
 static const char *TAG = "ambience";
@@ -148,10 +147,9 @@ void app_main(void) {
     const yk_link_config_t link = {.board = "tikpal-r1", .app_slug = APP_SLUG, .app_version = APP_VERSION,
                                    .layout = "yaykit-v1", .idle_seconds = 90, .on_command = on_command};
     ESP_ERROR_CHECK(yk_link_init(&link));
-    // 5. The card (before the library is read, so the sounds already on it play offline), then the network: the
-    //    sounds come from the server once per launch (sync), over the Wi-Fi Yay set up.
+    // 5. The card (before the library is read, so the sounds already on it play offline). The sync brings up the
+    //    Wi-Fi Yay set up, and only when the card lacks a sound.
     if (!store_mount()) ESP_LOGW(TAG, "no TF card: the sounds cannot be kept");
-    if (yk_wifi_start() != ESP_OK) ESP_LOGW(TAG, "no Wi-Fi: the sounds on the card still play");
     sync_start();
 
     // 6. The screen; then confirm the image (the bootloader would roll back an app that never gets here).

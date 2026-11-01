@@ -1,5 +1,6 @@
-// Brings the card up to the library on the server: once per launch, in its own task. What is on the card is what the
-// last sync verified (manifest.json there), so an interrupted sync simply continues next time.
+// Brings the card up to the library on the server, in its own task. A card that already has every sound needs no
+// network; without one, the sounds on the card are used as they are. What is on the card is what the last sync
+// verified (manifest.json there), so an interrupted sync simply continues next time.
 #pragma once
 
 #include <stdbool.h>
@@ -14,12 +15,11 @@ typedef enum {
     SYNC_CHECKING,      // asking the server what is there
     SYNC_DOWNLOADING,   // sync_progress() says how far
     SYNC_DONE,          // up to date (sync_failures() may still be non-zero)
-    SYNC_NO_NET,        // Wi-Fi did not come up: "回 Yay 设置网络"
     SYNC_NO_STORAGE,    // the card's directory is not there
     SYNC_FAILED,        // the server's manifest could not be fetched or read
 } sync_phase_t;
 
-/** Starts the sync task (once; later calls do nothing). Call after yk_wifi_start(). */
+/** Starts the sync task (once; later calls do nothing). It starts the Wi-Fi itself, and only when a sound is missing. */
 void sync_start(void);
 
 sync_phase_t sync_phase(void);

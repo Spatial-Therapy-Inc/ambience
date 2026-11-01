@@ -155,15 +155,30 @@ static bool download(const lib_sound_t *s) {
     return store_save_library(&s_libs->next);
 }
 
+/** True when the card's library lists sounds and every file of them is on the card: nothing to download. */
+static bool card_complete(const lib_t *lib) {
+    if (!lib->count) return false;
+    for (int i = 0; i < lib->count; i++) {
+        if (!files_present(&lib->sounds[i])) return false;
+    }
+    return true;
+}
+
 static void run_sync(void) {
     s_failures = 0;
-    s_phase = SYNC_WAITING_NET;
-    if (!yk_wifi_wait_connected(WIFI_WAIT_MS)) {
-        s_phase = SYNC_NO_NET;
-        return;
-    }
     if (!store_mount()) {  // the card may have been put in since the start
         s_phase = SYNC_NO_STORAGE;
+        return;
+    }
+    store_load_library(&s_libs->have);
+    // Everything is on the card: no Wi-Fi and no server. The network comes up only when a sound is missing.
+    if (card_complete(&s_libs->have)) {
+        s_phase = SYNC_DONE;
+        return;
+    }
+    s_phase = SYNC_WAITING_NET;
+    if (yk_wifi_start() != ESP_OK || !yk_wifi_wait_connected(WIFI_WAIT_MS)) {
+        s_phase = SYNC_DONE;  // no network: the sounds on the card still play, and nothing is judged a failure
         return;
     }
     s_phase = SYNC_CHECKING;
@@ -183,7 +198,6 @@ static void run_sync(void) {
         s_phase = SYNC_FAILED;
         return;
     }
-    store_load_library(&s_libs->have);
     lib_plan(&s_libs->want, &s_libs->have, &s_plan);
     // The card's list is a shortcut, not the truth: a sound it lists is kept only while its files are there with the
     // right sizes, and a sound it does not list (copied by hand, say) is kept when its files match the hashes.
