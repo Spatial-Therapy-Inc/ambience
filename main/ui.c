@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "board.h"
 #include "esp_heap_caps.h"
@@ -20,12 +21,18 @@
 #include "yk_rim.h"
 #include "yk_round.h"
 #include "yk_yay.h"
+#include "yaykit_speak.h"
+#include "yaykit_wifi.h"
 
 #define DIM_AFTER_US (60LL * 1000 * 1000)  // no touch or key for a minute: the screen dims (it stays on while it plays)
 #define DIAL_SHOW_US (1200LL * 1000)       // the dial stays on the rim after the finger has left
 #define FADE_MS 2000                        // the sound fades out over this before Yay
 #define LEAVE_GRACE_US (500LL * 1000)       // ... and at most this long after the fade is due
 #define SLOP 16                             // px a finger may wander and still be a tap
+#define PILL_SHOW_US (3000LL * 1000)        // the time shows this long after a tap (or when the sound starts)
+#define WARN_MS (60LL * 1000)               // a minute before the end the rim flashes once
+#define FADE_BEFORE_MS (30LL * 1000)        // the sound fades over the last half minute
+#define CLOCK_OK 1735689600                 // 2025-01-01: an earlier time means the clock was never set
 
 typedef enum { PAGE_BROWSE = 0, PAGE_PLAYING } page_t;
 
@@ -35,6 +42,12 @@ static lv_obj_t *s_name_browse, *s_detail, *s_status;
 static lv_obj_t *s_img_browse, *s_img_playing;
 static yk_rim_t *s_rim;
 static yk_notice_line_t *s_notice;
+static lv_obj_t *s_time_pill, *s_time_text;  // the time, for a moment on the playing page
+static int64_t s_pill_until_us;
+static lv_obj_t *s_sheet;                    // the pull-down status sheet (the same one the main Yay shows)
+static bool s_sheet_open;
+static bool s_alerted;                       // the rim has flashed for the last minute
+static bool s_fading;                        // the sound is fading over the last half minute
 
 static lib_t *s_lib;              // what can be played: the card's copy of the library (PSRAM)
 static int s_index;               // the sound selected on the browse page
@@ -222,6 +235,8 @@ static void note_activity(void) {
     }
 }
 
+static void show_end_time(void);
+
 static void enter_playing(void) {
     if (!s_lib->count) return;
     char path[160];
@@ -230,10 +245,41 @@ static void enter_playing(void) {
     s_total_min = amb_duration_minutes(s_step);
     s_start_us = now_us();
     s_leaving = false;
+    s_alerted = s_fading = false;
     s_page = PAGE_PLAYING;
     if (!player_playing(path)) player_play(path);
     store_save_last_sound(s_lib->sounds[s_index].id);
     show_page();
+    show_end_time();
+}
+
+/** Shows a short line on the playing page for a moment. */
+static void show_pill(const char *text) {
+    lv_label_set_text(s_time_text, text);
+    lv_obj_set_hidden(s_time_pill, false);
+    s_pill_until_us = now_us() + PILL_SHOW_US;
+}
+
+/** The time left while it plays: "12 min left" (rounded up). */
+static void show_time_left(void) {
+    if (!s_start_us) return;
+    const int64_t left = amb_remaining_ms(s_start_us, now_us(), (int64_t)s_total_min * 60 * 1000);
+    char text[48];
+    snprintf(text, sizeof(text), s_english ? "%d min left" : "还剩 %d 分钟", (int)((left + 59999) / 60000));
+    show_pill(text);
+}
+
+/** The end time when the sound starts: "Ends 10:42". Only when the clock is set (it is not, until the network has set it). */
+static void show_end_time(void) {
+    const time_t now = time(NULL);
+    if (now < CLOCK_OK) return;
+    const time_t end = now + (time_t)s_total_min * 60;
+    struct tm tm;
+    localtime_r(&end, &tm);
+    char hm[8], text[48];
+    strftime(hm, sizeof(hm), "%H:%M", &tm);
+    snprintf(text, sizeof(text), s_english ? "Ends %s" : "%s 结束", hm);
+    show_pill(text);
 }
 
 /** Back to the browse page: the sound goes on as the preview. */
@@ -279,11 +325,38 @@ static void dial_to(int x, int y) {
 
 static void on_tap(void) {
     if (s_page == PAGE_BROWSE) enter_playing();
-    else back_to_browse();
+    else show_time_left();  // while it plays a tap shows the time left; the side key stops it
 }
 
-/** Touches on the glass: a tap starts or stops playing; a swipe on the browse page changes the sound; the rim's dial
- *  sets the duration while the finger is on it. A touch never wakes a screen the side key put off. */
+/** The Wi-Fi as the status sheet shows it: 0 off, 1 connecting, 2 connected. */
+static int wifi_now(void) {
+    switch (yk_wifi_state()) {
+    case YK_WIFI_CONNECTED: return 2;
+    case YK_WIFI_CONNECTING: return 1;
+    default: return 0;
+    }
+}
+
+/** Pulls the status sheet down (show) or up: the clock, Wi-Fi, battery and volume, read as it opens. */
+static void show_sheet(bool show) {
+    if (!s_sheet || s_sheet_open == show) return;
+    s_sheet_open = show;
+    char clock[8] = "--:--";  // until the network has set the clock
+    const time_t now = time(NULL);
+    if (now >= CLOCK_OK) {
+        struct tm tm;
+        localtime_r(&now, &tm);
+        strftime(clock, sizeof(clock), "%H:%M", &tm);
+    }
+    board_battery_t bat;
+    const bool has_bat = board_battery(&bat) == ESP_OK && bat.percent >= 0;
+    const yk_status_t st = {.clock = clock, .wifi = wifi_now(), .battery = has_bat ? bat.percent : -1,
+                            .charging = has_bat && bat.charging, .volume = yk_speak_get_volume(), .credits = -1};
+    yk_ui_status_show(s_sheet, &st, show);
+}
+
+/** Touches on the glass: a tap starts playing, or shows the time left while it plays; a swipe on the browse page changes
+ *  the sound; the rim's dial sets the duration while the finger is on it. A touch never wakes a screen the side key put off. */
 static void on_touch(lv_event_t *e) {
     const lv_event_code_t code = lv_event_get_code(e);
     lv_indev_t *in = lv_indev_active();
@@ -310,7 +383,9 @@ static void on_touch(lv_event_t *e) {
     } else if (code == LV_EVENT_GESTURE) {
         if (!s_press.active || s_press.dialing || s_sleeping) return;
         const lv_dir_t dir = in ? lv_indev_get_gesture_dir(in) : LV_DIR_NONE;
-        if (dir == LV_DIR_LEFT) change_sound(1);
+        if (dir == LV_DIR_BOTTOM) show_sheet(true);   // a swipe down pulls the status sheet down
+        else if (dir == LV_DIR_TOP) show_sheet(false);
+        else if (dir == LV_DIR_LEFT) change_sound(1);
         else if (dir == LV_DIR_RIGHT) change_sound(-1);
         s_press.gestured = true;
     } else if (code == LV_EVENT_RELEASED) {
@@ -322,7 +397,11 @@ static void on_touch(lv_event_t *e) {
             refresh();
             return;
         }
-        if (!s_press.moved && !s_press.gestured) on_tap();
+        if (s_sheet_open) {
+            if (!s_press.moved && !s_press.gestured) show_sheet(false);  // a tap on the sheet closes it
+        } else if (!s_press.moved && !s_press.gestured) {
+            on_tap();
+        }
     }
 }
 
@@ -403,16 +482,28 @@ static void tick(lv_timer_t *timer) {
     }
     watch_sync();
 
+    if (s_pill_until_us && now >= s_pill_until_us) {
+        s_pill_until_us = 0;
+        lv_obj_set_hidden(s_time_pill, true);
+    }
     if (s_page == PAGE_PLAYING && s_start_us && !s_leaving) {
-        // No time on screen while it plays: the timer only ends the sound (and the rim shows how far it has got).
+        // No time on screen while it plays: the rim shows how far it has got, and the time comes for a moment on a tap.
         const int64_t left = amb_remaining_ms(s_start_us, now, (int64_t)s_total_min * 60 * 1000);
+        if (!s_alerted && left <= WARN_MS) {
+            s_alerted = true;
+            yk_rim_set(s_rim, YK_RIM_ALERT, NULL);  // one flash; the countdown goes on after it
+        }
+        if (!s_fading && left <= FADE_BEFORE_MS) {
+            s_fading = true;
+            player_fade_out((int)FADE_BEFORE_MS);  // the sound goes quiet over the last half minute
+        }
         if (left == 0) {
-            // The timer ran out: the sound fades, then the app goes back to Yay.
+            // The timer ran out: the sound is quiet already (or fades now), then the app goes back to Yay.
             s_last_played_us = now - s_start_us;
             s_start_us = 0;
             s_leaving = true;
-            s_leave_due_us = now + (int64_t)FADE_MS * 1000 + LEAVE_GRACE_US;
-            player_fade_out(FADE_MS);
+            s_leave_due_us = now + (s_fading ? 0 : (int64_t)FADE_MS * 1000) + LEAVE_GRACE_US;
+            if (!s_fading) player_fade_out(FADE_MS);
         }
     }
     if (s_leaving && !s_going_home && (!player_busy() || now >= s_leave_due_us)) {
@@ -429,12 +520,14 @@ static void tick(lv_timer_t *timer) {
 
 void ui_build(lv_obj_t *screen, bool english) {
     s_english = english;
+    // Beijing time for now: the device keeps UTC, and the app does not know the phone's time zone yet.
+    setenv("TZ", "CST-8", 1);
+    tzset();
     yk_ui_set_english(english);
     lv_obj_set_scrollable(screen, false);
     lv_obj_set_style_bg_color(screen, lv_color_hex(YK_PAPER), 0);
     lv_obj_add_event_cb(screen, on_touch, LV_EVENT_ALL, NULL);
 
-    s_rim = yk_rim_create(screen);
     s_browse = lv_obj_create(screen);
     s_playing = lv_obj_create(screen);
     lv_obj_t *groups[] = {s_browse, s_playing};
@@ -464,6 +557,23 @@ void ui_build(lv_obj_t *screen, bool english) {
     s_img_playing = lv_image_create(s_playing);
     lv_obj_set_pos(s_img_playing, 0, 0);
     lv_obj_set_hidden(s_img_playing, true);
+    // The time, for a moment (hidden until a tap, or until the sound starts): a dark pill, so it reads on any picture.
+    s_time_pill = lv_obj_create(s_playing);
+    lv_obj_set_size(s_time_pill, 220, 40);
+    lv_obj_set_pos(s_time_pill, YK_CX - 110, 372);
+    lv_obj_set_style_radius(s_time_pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_time_pill, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_time_pill, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(s_time_pill, 0, 0);
+    lv_obj_set_style_pad_all(s_time_pill, 0, 0);
+    lv_obj_set_clickable(s_time_pill, false);
+    lv_obj_set_scrollable(s_time_pill, false);
+    lv_obj_set_hidden(s_time_pill, true);
+    s_time_text = yk_ui_label(s_time_pill, "", 0, (40 - 27) / 2, 220, YK_SIZE_STATUS, YK_INK);
+
+    // The rim, then the status sheet, last: each is drawn over the pages (the playing picture covers the whole glass).
+    s_rim = yk_rim_create(screen);
+    s_sheet = yk_ui_status_sheet(screen);
 
     s_lib = heap_caps_calloc(1, sizeof(*s_lib), MALLOC_CAP_SPIRAM);
     ESP_ERROR_CHECK(s_lib ? ESP_OK : ESP_ERR_NO_MEM);
