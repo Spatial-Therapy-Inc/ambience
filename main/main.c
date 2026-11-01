@@ -1,106 +1,69 @@
-// Extension firmware template (yaykit/docs/development/firmware-guide.md 6, yay-device.md 6.10). It shows the
-// order every extension firmware follows: NVS (never erased) -> yaykit_app (crash loop guard) -> board -> side
-// key -> Yaykit Link -> screen -> console -> yk_app_ready(). The app itself is a tap counter: tap adds one, hold resets, a double
-// click opens the app ring (yaykit_app), and the first time in the app the hint arrow says so (yk_hint APPS). Copy
-// this directory, rename the slug and the project, then replace the counter with your app.
+// Ambience (环境音): listen to a sound from the library, then play it for a chosen time and go back to Yay. The order
+// of the start-up is the one every extension firmware follows (yaykit/docs/app-guide.md 4): NVS (never erased) ->
+// yaykit_app (crash loop guard) -> board -> side key -> Yaykit Link -> screen -> console -> yk_app_ready().
+#include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "board.h"
 #include "cjk_font.h"
-#include "counter.h"
 #include "esp_console.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "nvs_flash.h"
+#include "player.h"
+#include "push.h"
+#include "store.h"
+#include "sync.h"
+#include "ui.h"
 #include "yaykit_app.h"
 #include "yaykit_key.h"
+#include "yaykit_speak.h"
 #include "yaykit_link.h"
 #include "yaykit_ui.h"
-#include "yk_hint.h"
+#include "yaykit_wifi.h"
 
 #define APP_SLUG "ambience"
 static const char *TAG = "ambience";
 
-static counter_t s_count;
-static int s_rounds, s_best_round = -1;  // rounds ended with a hold, and which one was the best (0-based)
-static lv_obj_t *s_value;
-static volatile bool s_tapped, s_held;  // set in the key task, acted on in the LVGL task
-
-/** Through yaykit_app (yk_app_on_key): returns whether the event was used. A hold an app does not use asks
- *  「回到 Yay 说？」; this one uses both. */
+/** Through yaykit_app (yk_app_on_key): a short press is ours (the pages decide what it does). A hold is not used, so
+ *  the system may ask 「回到 Yay 说？」 as it does for any app without a conversation. */
 static bool on_key(const yk_key_event_t *ev, void *ctx) {
     (void)ctx;
-    if (ev->type == YK_KEY_TAP) s_tapped = true;
-    else if (ev->type == YK_KEY_HOLD) s_held = true;
-    // YK_KEY_DOUBLE is yaykit_app's: the app ring.
-    return ev->type == YK_KEY_TAP || ev->type == YK_KEY_HOLD;
+    if (ev->type != YK_KEY_TAP) return false;
+    ui_side_key_tap();
+    return true;
 }
 
-static void show(void) {
-    char text[32];
-    counter_text(&s_count, false, text, sizeof(text));
-    lv_label_set_text(s_value, text);
-}
-
-/** LVGL timer: runs with the board lock held, so it may touch the screen. */
-static void tick(lv_timer_t *timer) {
-    (void)timer;
-    if (s_tapped) {
-        s_tapped = false;
-        counter_tap(&s_count);
-        printf("AMBIENCE_TAP count=%d\n", s_count.taps);
-        show();
-    }
-    if (s_held) {
-        s_held = false;
-        s_rounds++;
-        const bool best = counter_reset(&s_count);
-        if (best) s_best_round = s_rounds - 1;
-        printf("AMBIENCE_RESET best=%d new=%d\n", s_count.best, best);
-        show();
-    }
-}
-
-/** Leaving for Yay (a double click, app.exit): a record for the platform and what Yay shows and says when it is
- *  back. Runs in a task of yaykit_app's, cut after YK_APP_LEAVE_MS (400 ms): keep it to writing. */
+/** Leaving for Yay (a double click, yk_return_home): the sound stops, and Yay hears how long it played. Runs in a
+ *  task of yaykit_app's, cut after YK_APP_LEAVE_MS (400 ms): keep it to writing. */
 static void on_leave(void *ctx) {
     (void)ctx;
-    const int taps = s_count.taps, rounds = s_rounds + (taps > 0);
-    if (!rounds) return;  // nothing happened: Yay just comes back
-    char data[64];
-    snprintf(data, sizeof(data), "{\"taps\":%d,\"rounds\":%d}", taps, rounds);
-    // The record waits in the outbox until Yay is online (yk_app_record): the app needs no network.
-    const bool recorded = yk_app_record("ambience.count", data) == ESP_OK;
-    // The summary Yay draws in its ring: up to 3 numbers, a bead per round (the best one in coral).
+    ui_leave();
+    const int minutes = ui_played_minutes();
+    if (minutes < 1) return;  // nothing worth a sentence
+    const bool english = store_english();
     yk_summary_t summary;
     yk_summary_init(&summary);
     char value[12];
-    snprintf(value, sizeof(value), "%d", rounds);
-    yk_summary_stat(&summary, value, "轮");
-    snprintf(value, sizeof(value), "%d", s_count.best > taps ? s_count.best : taps);
-    yk_summary_stat(&summary, value, "最多");
-    yk_summary_beads(&summary, rounds, &s_best_round, s_best_round >= 0);
-    summary.recorded = recorded;
-    // One sentence Yay says (not after 30 minutes), and data for the platform.
+    snprintf(value, sizeof(value), "%d", minutes);
+    yk_summary_stat(&summary, value, english ? "minutes" : "分钟");
     char sentence[48];
-    snprintf(sentence, sizeof(sentence), "数了 %d 轮", rounds);
-    cJSON *doc = cJSON_Parse(data);
-    yk_app_set_result_summary(sentence, &summary, doc);
-    cJSON_Delete(doc);
+    snprintf(sentence, sizeof(sentence), english ? "Played ambience for %d minutes" : "环境音播放了 %d 分钟", minutes);
+    yk_app_set_result_summary(sentence, &summary, NULL);
 }
 
 static esp_err_t on_command(const char *name, const cJSON *args, cJSON *reply, const char **code, void *ctx) {
+    (void)args;
     (void)ctx;
     yk_app_input();
     esp_err_t err = yk_app_command(name, args, reply, code);  // app.exit, app.recovery, app.status
     if (err != ESP_ERR_NOT_SUPPORTED) return err;
     if (!strcmp(name, "ambience.status")) {
-        cJSON_AddNumberToObject(reply, "taps", s_count.taps);
-        cJSON_AddNumberToObject(reply, "best", s_count.best);
+        cJSON_AddNumberToObject(reply, "sounds", ui_sound_count());
         return ESP_OK;
     }
     *code = "UNKNOWN_COMMAND";
@@ -115,11 +78,41 @@ static int heap_cmd(int argc, char **argv) {
     return 0;
 }
 
+/** Lists one folder of the card: a line per file, with its size (YK_CARD keeps it in the logs' filter). */
+static void list_card_dir(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) {
+        printf("YK_CARD %s: cannot open (errno %d)\n", path, errno);
+        return;
+    }
+    int count = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char full[300];
+        snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
+        struct stat st;
+        printf("YK_CARD %s %ld\n", full, stat(full, &st) == 0 ? (long)st.st_size : -1L);
+        count++;
+    }
+    closedir(d);
+    printf("YK_CARD %s: %d entries\n", path, count);
+}
+
+static int card_cmd(int argc, char **argv) {
+    (void)argc, (void)argv;
+    list_card_dir("/sdcard");
+    list_card_dir("/sdcard/ambience");
+    list_card_dir("/sdcard/ambient");
+    return 0;
+}
+
 static void start_console(void) {
     esp_console_repl_t *repl = NULL;
     esp_console_repl_config_t cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     cfg.prompt = APP_SLUG ">";
     cfg.task_stack_size = 8192;
+    cfg.max_cmdline_length = 1536;  // a sound piece from push_sounds.py: about 1.4 KB in base64
     esp_console_dev_usb_serial_jtag_config_t usb = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_console_new_repl_usb_serial_jtag(&usb, &cfg, &repl));
     esp_console_register_help_command();
@@ -128,6 +121,9 @@ static void start_console(void) {
     yk_ui_register_snapshot();
     const esp_console_cmd_t heap = {.command = "heap", .help = "available memory", .func = heap_cmd};
     ESP_ERROR_CHECK(esp_console_cmd_register(&heap));
+    const esp_console_cmd_t card = {.command = "card", .help = "files on the TF card", .func = card_cmd};
+    ESP_ERROR_CHECK(esp_console_cmd_register(&card));
+    push_register();
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
 }
 
@@ -135,47 +131,39 @@ void app_main(void) {
     // 1. NVS: never erase it (it is shared with every app and holds the Wi-Fi credentials).
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK) ESP_LOGE(TAG, "NVS unavailable (%s); running without saved settings", esp_err_to_name(err));
-    // 2. yaykit_app first, so that a crash anywhere below counts towards the crash loop guard (it also subscribes
-    //    for the double click home).
+    // 2. yaykit_app first, so that a crash anywhere below counts towards the crash loop guard.
     ESP_ERROR_CHECK(yk_app_start(&(yk_app_config_t){.slug = APP_SLUG, .version = APP_VERSION}));
     yk_app_on_leave(on_leave, NULL);
-    // 3. Board and screen (dark until the first frame: no flash of a blank screen after the switch), then the side key.
+    // 3. Board and screen (dark until the first frame), then the side key. delay_tap: the first press of a double
+    //    click (the app ring) is not a tap; a tap comes 0.45 s after its release.
     if (!board_display_start_opts(&(board_display_opts_t){.start_dark = true})) {
         ESP_LOGE(TAG, "display failed");
         return;
     }
-    // delay_tap: the first press of a double click (the app ring) is not a tap; a tap comes 0.45 s after its release.
     ESP_ERROR_CHECK(yk_key_init(&(yk_key_config_t){.delay_tap = true}));
     ESP_ERROR_CHECK(yk_app_on_key(on_key, NULL));
+    // The speaker: without it the app still browses, and says nothing about the sound.
+    if (yk_speak_init_cfg(&(yk_speak_config_t){0}) != ESP_OK) ESP_LOGW(TAG, "no speaker: the sounds stay silent");
     // 4. Yaykit Link: `yk info` and `yk cmd` over USB (BLE stays off until asked for).
     const yk_link_config_t link = {.board = "tikpal-r1", .app_slug = APP_SLUG, .app_version = APP_VERSION,
                                    .layout = "yaykit-v1", .idle_seconds = 90, .on_command = on_command};
     ESP_ERROR_CHECK(yk_link_init(&link));
-    // 5. Launch parameters from Yay (read once).
-    yk_launch_t launch;
-    if (yk_app_launch(&launch) == ESP_OK && launch.present) printf("AMBIENCE_LAUNCH intent=%s params=%s\n", launch.intent, launch.params);
+    // 5. The card (before the library is read, so the sounds already on it play offline), then the network: the
+    //    sounds come from the server once per launch (sync), over the Wi-Fi Yay set up.
+    if (!store_mount()) ESP_LOGW(TAG, "no TF card: the sounds cannot be kept");
+    if (yk_wifi_start() != ESP_OK) ESP_LOGW(TAG, "no Wi-Fi: the sounds on the card still play");
+    sync_start();
 
     // 6. The screen; then confirm the image (the bootloader would roll back an app that never gets here).
     board_lock(-1);
     ESP_ERROR_CHECK(cjk_font_init());
     lv_obj_t *screen = lv_obj_create(NULL);
-    lv_obj_set_scrollable(screen, false);
-    // The round-screen spec's colours and sizes (yk_round.h): the same on every firmware.
-    lv_obj_set_style_bg_color(screen, lv_color_hex(YK_PAPER), 0);
-    yk_ui_label(screen, "计数", 0, 100, 466, YK_SIZE_STATUS, YK_SAGE_TEXT);
-    s_value = yk_ui_label(screen, "", 0, 190, 466, 44, YK_INK);
-    yk_ui_label(screen, "短按加一 · 按住清零", 0, 330, 466, YK_SIZE_MIN, YK_INK2);
-    show();
+    ui_build(screen, store_english());
     lv_screen_load(screen);
     lv_refr_now(NULL);
     board_brightness_set(board_pref_brightness());  // the device's brightness, set in Yay (P10)
-    // The first time in this app: an arrow at the side key, 「双击：应用和回家」 (yk_hint, P24), until the app ring was
-    // opened once. Any press takes it away (yaykit_app).
-    if (yk_hint_should(YK_HINT_APPS)) yk_hint_show(screen, YK_HINT_APPS, NULL);
-    lv_timer_create(tick, 50, NULL);
     board_unlock();
-    // 7. The console, then yk_app_ready(): its banner tells tools the app is up, so the console must already
-    //    listen (a command sent right after the banner was lost when the console came second).
+    // 7. The console, then yk_app_ready(): its banner tells tools the app is up, so the console must already listen.
     start_console();
     yk_app_ready();
 }

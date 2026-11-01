@@ -1,0 +1,246 @@
+#include "sync.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "fetch.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "library.h"
+#include "manifest.h"
+#include "mbedtls/sha256.h"
+#include "store.h"
+#include "yaykit_wifi.h"
+
+static const char *TAG = "ambience";
+#define WIFI_WAIT_MS 60000
+#define MANIFEST_TRIES 5
+#define MANIFEST_WAIT_MS 20000
+#define MANIFEST_MAX (64 * 1024)
+#define TASK_STACK 12288
+
+// The three libraries are on the heap (PSRAM): 32 sounds of three files are about 11 KB each, too much for the internal
+// RAM. Made once, in sync_start(), before the task runs.
+typedef struct {
+    lib_t want, have, next;
+} sync_libs_t;
+static sync_libs_t *s_libs;
+static lib_plan_t s_plan;
+
+static volatile sync_phase_t s_phase;
+static volatile int s_done, s_total, s_failures;
+static bool s_started;
+
+/** The file's SHA-256 is the manifest's (and its size too): a file copied by hand is as good as a download. */
+static bool file_matches(const char *path, const lib_file_t *f) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        ESP_LOGW(TAG, "%s: missing", path);
+        return false;
+    }
+    uint8_t *buf = malloc(8192);
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    uint32_t total = 0;
+    size_t n;
+    while (buf && (n = fread(buf, 1, 8192, fp)) > 0) {
+        mbedtls_sha256_update(&ctx, buf, n);
+        total += (uint32_t)n;
+    }
+    const bool read_ok = buf && ferror(fp) == 0;
+    fclose(fp);
+    free(buf);
+    uint8_t digest[32];
+    mbedtls_sha256_finish(&ctx, digest);
+    mbedtls_sha256_free(&ctx);
+    if (!read_ok || total != f->size) {
+        ESP_LOGW(TAG, "%s: %u bytes, want %u (read %s)", path, (unsigned)total, (unsigned)f->size, read_ok ? "ok" : "failed");
+        return false;
+    }
+    char hex[LIB_SHA_LEN + 1];
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    if (strcmp(hex, f->sha256) != 0) {
+        ESP_LOGW(TAG, "%s: hash %s, want %s", path, hex, f->sha256);
+        return false;
+    }
+    return true;
+}
+
+/** All three files of a sound are on the card and match the manifest by hash. */
+static bool sound_matches(const lib_sound_t *s) {
+    for (int p = 0; p < LIB_PARTS; p++) {
+        char path[160];
+        store_sound_path(s->id, (lib_part_t)p, false, path, sizeof(path));
+        if (!file_matches(path, &s->file[p])) return false;
+    }
+    return true;
+}
+
+/** All three files of a sound are on the card, with the sizes the manifest gives. */
+static bool files_present(const lib_sound_t *s) {
+    for (int p = 0; p < LIB_PARTS; p++) {
+        char path[160];
+        store_sound_path(s->id, (lib_part_t)p, false, path, sizeof(path));
+        struct stat st;
+        if (stat(path, &st) != 0 || (uint32_t)st.st_size != s->file[p].size) return false;
+    }
+    return true;
+}
+
+/** Removes every file of a sound (its temporary copies too). */
+static void remove_sound_files(const char *id) {
+    char path[160];
+    for (int p = 0; p < LIB_PARTS; p++) {
+        store_sound_path(id, (lib_part_t)p, false, path, sizeof(path));
+        remove(path);
+        store_sound_path(id, (lib_part_t)p, true, path, sizeof(path));
+        remove(path);
+    }
+}
+
+/** Keeps what is already right, removes what is no longer published or has changed, and writes the plan's state. */
+static void prepare(void) {
+    memset(&s_libs->next, 0, sizeof(s_libs->next));
+    for (int i = 0; i < s_libs->have.count; i++) {
+        if (s_plan.stale[i]) remove_sound_files(s_libs->have.sounds[i].id);
+    }
+    for (int i = 0; i < s_libs->want.count; i++) {
+        if (s_plan.keep[i]) {
+            s_libs->next.sounds[s_libs->next.count++] = s_libs->want.sounds[i];
+        } else {
+            remove_sound_files(s_libs->want.sounds[i].id);  // changed: the old copies are no good any more
+        }
+    }
+    store_save_library(&s_libs->next);
+}
+
+/** Downloads one file of a sound into place. */
+static bool download_part(const lib_sound_t *s, lib_part_t part) {
+    char url[256], tmp[160], final[160];
+    snprintf(url, sizeof(url), "%s%s%s", AMB_BASE_URL, s->id, lib_part_suffix(part));
+    store_sound_path(s->id, part, true, tmp, sizeof(tmp));
+    store_sound_path(s->id, part, false, final, sizeof(final));
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    const esp_err_t err = fetch_file(url, f, s->file[part].size, s->file[part].sha256);
+    const bool closed = fclose(f) == 0;
+    if (err != ESP_OK || !closed) {
+        ESP_LOGW(TAG, "%s%s not kept (%s)", s->id, lib_part_suffix(part), esp_err_to_name(err));
+        remove(tmp);
+        return false;
+    }
+    remove(final);
+    if (rename(tmp, final) != 0) {
+        remove(tmp);
+        return false;
+    }
+    return true;
+}
+
+/** Downloads the three files of one sound; the library on the card lists it only once all three are verified. */
+static bool download(const lib_sound_t *s) {
+    for (int p = 0; p < LIB_PARTS; p++) {
+        if (!download_part(s, (lib_part_t)p)) {
+            s_done += LIB_PARTS - p;  // the rest of this sound is not fetched: it still counts as passed
+            return false;
+        }
+        s_done++;
+    }
+    s_libs->next.sounds[s_libs->next.count++] = *s;
+    return store_save_library(&s_libs->next);
+}
+
+static void run_sync(void) {
+    s_failures = 0;
+    s_phase = SYNC_WAITING_NET;
+    if (!yk_wifi_wait_connected(WIFI_WAIT_MS)) {
+        s_phase = SYNC_NO_NET;
+        return;
+    }
+    if (!store_mount()) {  // the card may have been put in since the start
+        s_phase = SYNC_NO_STORAGE;
+        return;
+    }
+    s_phase = SYNC_CHECKING;
+    // The server is often slow to answer just after the Wi-Fi joins: the manifest is asked for again, a while later,
+    // before the sync gives up (the screen says so only then).
+    char *text = NULL;
+    for (int tries = 1; fetch_text(AMB_BASE_URL "manifest.json", MANIFEST_MAX, &text) != ESP_OK; tries++) {
+        if (tries >= MANIFEST_TRIES) {
+            s_phase = SYNC_FAILED;
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(MANIFEST_WAIT_MS));
+    }
+    const int usable = manifest_parse(text, &s_libs->want);
+    free(text);
+    if (usable < 0) {
+        s_phase = SYNC_FAILED;
+        return;
+    }
+    store_load_library(&s_libs->have);
+    lib_plan(&s_libs->want, &s_libs->have, &s_plan);
+    // The card's list is a shortcut, not the truth: a sound it lists is kept only while its files are there with the
+    // right sizes, and a sound it does not list (copied by hand, say) is kept when its files match the hashes.
+    for (int i = 0; i < s_libs->want.count; i++) {
+        const lib_sound_t *w = &s_libs->want.sounds[i];
+        if (s_plan.keep[i] && !files_present(w)) {
+            s_plan.keep[i] = false;
+            s_plan.downloads++;
+        } else if (!s_plan.keep[i] && sound_matches(w)) {
+            s_plan.keep[i] = true;
+            s_plan.downloads--;
+        }
+    }
+    prepare();
+    ESP_LOGW(TAG, "plan: %d of %d sounds to download", s_plan.downloads, s_libs->want.count);
+    if (s_plan.downloads == 0) {
+        s_phase = SYNC_DONE;
+        return;
+    }
+    s_phase = SYNC_DOWNLOADING;
+    s_done = 0;
+    s_total = s_plan.downloads * LIB_PARTS;  // progress counts files: a sound is three of them
+    for (int i = 0; i < s_libs->want.count; i++) {
+        if (s_plan.keep[i]) continue;
+        if (!download(&s_libs->want.sounds[i])) s_failures++;
+    }
+    s_phase = SYNC_DONE;
+    ESP_LOGI(TAG, "sync done: %d of %d files, %d sounds failed", s_done, s_total, s_failures);
+}
+
+static void sync_task(void *arg) {
+    (void)arg;
+    run_sync();
+    vTaskDelete(NULL);
+}
+
+void sync_start(void) {
+    if (s_started) return;
+    s_started = true;
+    s_libs = heap_caps_calloc(1, sizeof(*s_libs), MALLOC_CAP_SPIRAM);
+    if (!s_libs) {
+        s_phase = SYNC_FAILED;
+        ESP_LOGE(TAG, "no memory for the library");
+        return;
+    }
+    if (xTaskCreatePinnedToCoreWithCaps(sync_task, "amb_sync", TASK_STACK, NULL, 3, NULL, 0, MALLOC_CAP_SPIRAM) !=
+        pdPASS) {
+        s_phase = SYNC_FAILED;
+        ESP_LOGE(TAG, "no sync task");
+    }
+}
+
+sync_phase_t sync_phase(void) { return s_phase; }
+
+void sync_progress(int *done, int *total) {
+    *done = s_done;
+    *total = s_total;
+}
+
+int sync_failures(void) { return s_failures; }

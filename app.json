@@ -3,8 +3,8 @@
   "kind": "extension",
   "version": "0.1.0",
   "name": {
-    "zh": "ambience",
-    "en": "ambience"
+    "zh": "环境音",
+    "en": "Ambience"
   },
   "boards": [
     "tikpal-r1"
@@ -15,30 +15,34 @@
   "capabilities": {},
   "launch": {
     "summary": {
-      "zh": "计数器样板：短按加一，按住清零。",
-      "en": "Counter template: tap to count, hold to reset."
+      "zh": "环境音：选一段声音先听听，定好时长，到点自动回到 Yay。",
+      "en": "Ambience: preview a sound, pick how long, and it brings you back to Yay when time is up."
     },
     "examples": {
       "zh": [
-        "打开计数器",
-        "帮我数数"
+        "打开环境音",
+        "放点雨声",
+        "来点白噪音"
       ],
       "en": [
-        "Open the counter",
-        "Count for me"
+        "Open ambience",
+        "Play some rain",
+        "Play white noise"
       ]
     }
   },
   "aliases": {
     "zh": [
-      "计数器"
+      "环境声",
+      "白噪音"
     ],
     "en": [
-      "Counter"
+      "Ambient sounds",
+      "White noise"
     ]
   },
   "scenes": [
-    "tools"
+    "relax"
   ],
   "audience": "all",
   "pricing": {
