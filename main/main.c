@@ -159,7 +159,7 @@ void app_main(void) {
     ui_build(screen, store_english());
     lv_screen_load(screen);
     lv_refr_now(NULL);
-    board_brightness_set(board_pref_brightness());  // the device's brightness, set in Yay (P10)
+    board_brightness_set(yk_app_brightness());  // the device's brightness, set in Yay (P10)
     board_unlock();
     // 7. The console, then yk_app_ready(): its banner tells tools the app is up, so the console must already listen.
     start_console();

@@ -230,7 +230,7 @@ static void show_page(void) {
 static void note_activity(void) {
     s_activity_us = now_us();
     if (s_dimmed && !s_sleeping) {
-        board_brightness_set(board_pref_brightness());
+        board_brightness_set(yk_app_brightness());
         s_dimmed = false;
     }
 }

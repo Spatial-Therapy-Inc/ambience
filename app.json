@@ -1,7 +1,7 @@
 {
   "slug": "ambience",
   "kind": "extension",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "name": {
     "zh": "环境音",
     "en": "Ambience"
@@ -10,7 +10,7 @@
     "tikpal-r1"
   ],
   "layout": "yaykit-v1",
-  "minYay": "0.1.10",
+  "minYay": "0.1.13",
   "apiLevel": 3,
   "capabilities": {},
   "launch": {
@@ -47,5 +47,8 @@
   "audience": "all",
   "pricing": {
     "kind": "free"
+  },
+  "voiceCode": {
+    "number": 260
   }
 }
