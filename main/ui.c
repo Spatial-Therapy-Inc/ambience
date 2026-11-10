@@ -44,8 +44,6 @@ static yk_rim_t *s_rim;
 static yk_notice_line_t *s_notice;
 static lv_obj_t *s_time_pill, *s_time_text;  // the time, for a moment on the playing page
 static int64_t s_pill_until_us;
-static lv_obj_t *s_sheet;                    // the pull-down status sheet (the same one the main Yay shows)
-static bool s_sheet_open;
 static bool s_alerted;                       // the rim has flashed for the last minute
 static bool s_fading;                        // the sound is fading over the last half minute
 
@@ -328,33 +326,6 @@ static void on_tap(void) {
     else show_time_left();  // while it plays a tap shows the time left; the side key stops it
 }
 
-/** The Wi-Fi as the status sheet shows it: 0 off, 1 connecting, 2 connected. */
-static int wifi_now(void) {
-    switch (yk_wifi_state()) {
-    case YK_WIFI_CONNECTED: return 2;
-    case YK_WIFI_CONNECTING: return 1;
-    default: return 0;
-    }
-}
-
-/** Pulls the status sheet down (show) or up: the clock, Wi-Fi, battery and volume, read as it opens. */
-static void show_sheet(bool show) {
-    if (!s_sheet || s_sheet_open == show) return;
-    s_sheet_open = show;
-    char clock[8] = "--:--";  // until the network has set the clock
-    const time_t now = time(NULL);
-    if (now >= CLOCK_OK) {
-        struct tm tm;
-        localtime_r(&now, &tm);
-        strftime(clock, sizeof(clock), "%H:%M", &tm);
-    }
-    board_battery_t bat;
-    const bool has_bat = board_battery(&bat) == ESP_OK && bat.percent >= 0;
-    const yk_status_t st = {.clock = clock, .wifi = wifi_now(), .battery = has_bat ? bat.percent : -1,
-                            .charging = has_bat && bat.charging, .volume = yk_speak_get_volume(), .credits = -1};
-    yk_ui_status_show(s_sheet, &st, show);
-}
-
 /** Touches on the glass: a tap starts playing, or shows the time left while it plays; a swipe on the browse page changes
  *  the sound; the rim's dial sets the duration while the finger is on it. A touch never wakes a screen the side key put off. */
 static void on_touch(lv_event_t *e) {
@@ -383,9 +354,8 @@ static void on_touch(lv_event_t *e) {
     } else if (code == LV_EVENT_GESTURE) {
         if (!s_press.active || s_press.dialing || s_sleeping) return;
         const lv_dir_t dir = in ? lv_indev_get_gesture_dir(in) : LV_DIR_NONE;
-        if (dir == LV_DIR_BOTTOM) show_sheet(true);   // a swipe down pulls the status sheet down
-        else if (dir == LV_DIR_TOP) show_sheet(false);
-        else if (dir == LV_DIR_LEFT) change_sound(1);
+        // Down from the top edge is the system's pull-down; up and down do nothing here.
+        if (dir == LV_DIR_LEFT) change_sound(1);
         else if (dir == LV_DIR_RIGHT) change_sound(-1);
         s_press.gestured = true;
     } else if (code == LV_EVENT_RELEASED) {
@@ -397,11 +367,7 @@ static void on_touch(lv_event_t *e) {
             refresh();
             return;
         }
-        if (s_sheet_open) {
-            if (!s_press.moved && !s_press.gestured) show_sheet(false);  // a tap on the sheet closes it
-        } else if (!s_press.moved && !s_press.gestured) {
-            on_tap();
-        }
+        if (!s_press.moved && !s_press.gestured) on_tap();
     }
 }
 
@@ -571,9 +537,8 @@ void ui_build(lv_obj_t *screen, bool english) {
     lv_obj_set_hidden(s_time_pill, true);
     s_time_text = yk_ui_label(s_time_pill, "", 0, (40 - 27) / 2, 220, YK_SIZE_STATUS, YK_INK);
 
-    // The rim, then the status sheet, last: each is drawn over the pages (the playing picture covers the whole glass).
+    // The rim, last: it is drawn over the pages (the playing picture covers the whole glass).
     s_rim = yk_rim_create(screen);
-    s_sheet = yk_ui_status_sheet(screen);
 
     s_lib = heap_caps_calloc(1, sizeof(*s_lib), MALLOC_CAP_SPIRAM);
     ESP_ERROR_CHECK(s_lib ? ESP_OK : ESP_ERR_NO_MEM);

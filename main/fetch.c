@@ -17,10 +17,8 @@
 
 static const char *TAG = "ambience";
 
-// The device reaches the server through the HTTP proxy on the LAN (the same one the Mac uses): a CONNECT tunnel, then
-// TLS inside it. esp_http_client has no proxy support, so the request is made here.
-#define PROXY_HOST "192.168.10.171"
-#define PROXY_PORT "16005"
+// The device reaches the server directly: TCP to host:443, then TLS. The request is made here with mbedtls (one GET,
+// streamed in pieces), not esp_http_client.
 #define SERVER_PORT "443"
 #define READ_TIMEOUT_MS 30000  // no byte for this long: the download is given up
 #define HEAD_MAX 1024          // the status line and headers of an answer
@@ -28,7 +26,7 @@ static const char *TAG = "ambience";
 #define OPEN_TRIES 3
 #define OPEN_WAIT_MS 3000
 
-/** One connection: the tunnel's socket, and the TLS session on it. Made on the heap (it is about 2 KB). */
+/** One connection: the socket, and the TLS session on it. Made on the heap (it is about 2 KB). */
 typedef struct {
     mbedtls_net_context net;
     mbedtls_ssl_context ssl;
@@ -53,10 +51,6 @@ static void conn_free(conn_t *c) {
     mbedtls_ctr_drbg_free(&c->drbg);
     mbedtls_entropy_free(&c->entropy);
     mbedtls_net_free(&c->net);
-}
-
-static int net_read(conn_t *c, unsigned char *buf, size_t len) {
-    return mbedtls_net_recv_timeout(&c->net, buf, len, READ_TIMEOUT_MS);
 }
 
 static int tls_read(conn_t *c, unsigned char *buf, size_t len) {
@@ -114,30 +108,17 @@ static esp_err_t send_all(conn_t *c, const char *data, size_t len) {
     return ESP_OK;
 }
 
-/** Asks the proxy for a tunnel to host:443. */
-static esp_err_t tunnel_open(conn_t *c, const char *host) {
-    const int ret = mbedtls_net_connect(&c->net, PROXY_HOST, PROXY_PORT, MBEDTLS_NET_PROTO_TCP);
+/** Opens the TCP connection to host:443. */
+static esp_err_t tcp_open(conn_t *c, const char *host) {
+    const int ret = mbedtls_net_connect(&c->net, host, SERVER_PORT, MBEDTLS_NET_PROTO_TCP);
     if (ret != 0) {
-        ESP_LOGW(TAG, "cannot reach the proxy %s:%s (-0x%04x)", PROXY_HOST, PROXY_PORT, -ret);
-        return ESP_FAIL;
-    }
-    char req[160];
-    const int n = snprintf(req, sizeof(req), "CONNECT %s:%s HTTP/1.1\r\nHost: %s:%s\r\n\r\n", host, SERVER_PORT, host,
-                           SERVER_PORT);
-    // Before TLS: the CONNECT goes to the proxy in the clear, on the socket itself.
-    if (n <= 0 || n >= (int)sizeof(req) || mbedtls_net_send(&c->net, (const unsigned char *)req, (size_t)n) != n) {
-        return ESP_FAIL;
-    }
-    char head[HEAD_MAX];
-    if (read_head(c, net_read, head, sizeof(head)) < 0) return ESP_FAIL;
-    if (strlen(head) < 12 || strncmp(head, "HTTP/1.", 7) != 0 || strncmp(head + 9, "200", 3) != 0) {
-        ESP_LOGW(TAG, "proxy refused the tunnel: %.12s", head);
+        ESP_LOGW(TAG, "cannot reach %s (-0x%04x)", host, -ret);
         return ESP_FAIL;
     }
     return ESP_OK;
 }
 
-/** Starts TLS inside the tunnel; the server's certificate is checked against the bundle. */
+/** Starts TLS on the connection; the server's certificate is checked against the bundle. */
 static esp_err_t tls_open(conn_t *c, const char *host) {
     if (mbedtls_ctr_drbg_seed(&c->drbg, mbedtls_entropy_func, &c->entropy, (const unsigned char *)"ambience", 8) != 0) {
         return ESP_FAIL;
@@ -162,9 +143,9 @@ static esp_err_t tls_open(conn_t *c, const char *host) {
     return ESP_OK;
 }
 
-/** One try: the tunnel, TLS, the GET, and the answer's status and length. */
+/** One try: the connection, TLS, the GET, and the answer's status and length. */
 static esp_err_t try_open(conn_t *c, const char *host, const char *path, long *length) {
-    if (tunnel_open(c, host) != ESP_OK) return ESP_FAIL;
+    if (tcp_open(c, host) != ESP_OK) return ESP_FAIL;
     if (tls_open(c, host) != ESP_OK) return ESP_FAIL;
     char req[400];
     const int n = snprintf(req, sizeof(req),

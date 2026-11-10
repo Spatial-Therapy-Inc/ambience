@@ -37,8 +37,6 @@ void store_save_duration(int index);
 bool store_last_sound(char *id, size_t size);
 void store_save_last_sound(const char *id);
 
-/** The owner's language is English (anything but Chinese). NVS, from the account Yay keeps. */
-bool store_english(void);
 
 #ifdef __cplusplus
 }

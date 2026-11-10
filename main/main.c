@@ -44,7 +44,7 @@ static void on_leave(void *ctx) {
     ui_leave();
     const int minutes = ui_played_minutes();
     if (minutes < 1) return;  // nothing worth a sentence
-    const bool english = store_english();
+    const bool english = yk_app_english();
     yk_summary_t summary;
     yk_summary_init(&summary);
     char value[12];
@@ -100,9 +100,7 @@ static void list_card_dir(const char *path) {
 
 static int card_cmd(int argc, char **argv) {
     (void)argc, (void)argv;
-    list_card_dir("/sdcard");
-    list_card_dir("/sdcard/ambience");
-    list_card_dir("/sdcard/ambient");
+    list_card_dir(AMB_DIR);  // only the app's own folder (review rule F-08)
     return 0;
 }
 
@@ -156,7 +154,7 @@ void app_main(void) {
     board_lock(-1);
     ESP_ERROR_CHECK(cjk_font_init());
     lv_obj_t *screen = lv_obj_create(NULL);
-    ui_build(screen, store_english());
+    ui_build(screen, yk_app_english());
     lv_screen_load(screen);
     lv_refr_now(NULL);
     board_brightness_set(yk_app_brightness());  // the device's brightness, set in Yay (P10)

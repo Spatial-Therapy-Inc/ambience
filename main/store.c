@@ -194,16 +194,3 @@ void store_save_last_sound(const char *id) {
     nvs_close(h);
 }
 
-bool store_english(void) {
-    // Yay keeps the account's locale in its own namespace; only read here.
-    char locale[16] = {0};
-    bool ok;
-    nvs_handle_t h = 0;
-    ok = nvs_open("yk_acct", NVS_READONLY, &h) == ESP_OK;
-    if (ok) {
-        size_t len = sizeof(locale);
-        if (nvs_get_str(h, "loc", locale, &len) != ESP_OK) locale[0] = '\0';
-        nvs_close(h);
-    }
-    return locale[0] && strncmp(locale, "zh", 2) != 0;  // nothing kept: the device's default, Chinese
-}

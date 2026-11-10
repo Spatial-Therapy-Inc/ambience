@@ -1,7 +1,7 @@
 {
   "slug": "ambience",
   "kind": "extension",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "name": {
     "zh": "环境音",
     "en": "Ambience"
@@ -10,13 +10,13 @@
     "tikpal-r1"
   ],
   "layout": "yaykit-v1",
-  "minYay": "0.1.13",
-  "apiLevel": 3,
+  "minYay": "0.1.14",
+  "apiLevel": 4,
   "capabilities": {},
   "launch": {
     "summary": {
-      "zh": "环境音：选一段声音先听听，定好时长，到点自动回到 Yay。",
-      "en": "Ambience: preview a sound, pick how long, and it brings you back to Yay when time is up."
+      "zh": "环境音：选一段声音先听听，定好时长，到点自动回到主屏。",
+      "en": "Ambience: listen to a sound first, pick how long, and it brings you back home when time is up."
     },
     "examples": {
       "zh": [
