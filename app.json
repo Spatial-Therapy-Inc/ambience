@@ -1,7 +1,7 @@
 {
   "slug": "ambience",
   "kind": "extension",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "name": {
     "zh": "环境音",
     "en": "Ambience"
@@ -50,5 +50,16 @@
   },
   "voiceCode": {
     "number": 260
+  },
+  "privacy": {
+    "collects": [
+      {
+        "data": "usage",
+        "why": {
+          "zh": "离开时把这次听了几分钟告诉 Yay",
+          "en": "When you leave, tells Yay how many minutes you listened"
+        }
+      }
+    ]
   }
 }
