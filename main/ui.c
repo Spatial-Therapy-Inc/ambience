@@ -442,6 +442,12 @@ static void watch_sync(void) {
 static void tick(lv_timer_t *timer) {
     (void)timer;
     const int64_t now = now_us();
+    // The app ring (a double press) draws on this screen: wake it if a short press had put it out, or the ring opens dark.
+    if (s_sleeping && yk_apps_is_open()) {
+        s_sleeping = false;
+        board_display_wake(-1);
+        note_activity();
+    }
     if (s_key_flag) {
         s_key_flag = false;
         on_side_key();
