@@ -17,7 +17,7 @@ extern "C" {
 #define AMB_HOME  AMB_MOUNT "/ambience"
 #define AMB_DIR   AMB_HOME "/sounds"
 
-/** Mounts the TF card if it is not mounted yet, makes AMB_DIR and moves the sounds of older versions into it. False when there is no usable card. A card that
+/** Mounts the TF card if it is not mounted yet, and makes AMB_DIR. False when there is no usable card. A card that
  *  is not FAT is left alone (never formatted). Called again later when the card may have been put in since. */
 bool store_mount(void);
 /** The directory exists and can be written. */

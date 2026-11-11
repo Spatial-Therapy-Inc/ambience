@@ -1,6 +1,5 @@
 #include "store.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,36 +28,6 @@ static const char *TAG = "ambience";
 
 static sdmmc_card_t *s_card;  // set while the card is mounted
 
-/** Moves the files in `from` (not its folders) into AMB_DIR; a name AMB_DIR has already is left where it is. */
-static int move_files(const char *from) {
-    DIR *d = opendir(from);
-    if (!d) return 0;
-    int moved = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') continue;
-        char src[300], dst[300];  // a name can be 255 bytes
-        snprintf(src, sizeof(src), "%s/%s", from, e->d_name);
-        snprintf(dst, sizeof(dst), "%s/%s", AMB_DIR, e->d_name);
-        struct stat st;
-        if (stat(src, &st) != 0 || S_ISDIR(st.st_mode)) continue;
-        if (stat(dst, &st) == 0) continue;  // the new folder has it already
-        if (rename(src, dst) == 0) moved++;
-    }
-    closedir(d);
-    return moved;
-}
-
-/** The sounds already downloaded move into AMB_DIR, so they are not downloaded again: 0.1.0-0.1.6 kept them in
- *  /sdcard/ambient (outside the app's folder; only moved out of here, never read for anything else), the first
- *  builds in /sdcard/ambience itself. The old folder goes once it is empty. */
-static void move_old_sounds(void) {
-    const char *old = AMB_MOUNT "/ambient";
-    const int moved = move_files(old) + move_files(AMB_HOME);
-    rmdir(old);  // only goes when empty
-    if (moved) ESP_LOGI(TAG, "moved %d files into %s", moved, AMB_DIR);
-}
-
 bool store_mount(void) {
     if (s_card) return store_ready();
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
@@ -82,8 +51,9 @@ bool store_mount(void) {
     s_card = card;
     ESP_LOGI(TAG, "TF card mounted: %u MB", (unsigned)(card->csd.capacity / 2048));  // sectors of 512 bytes
     if (mkdir(AMB_HOME, 0775) != 0 && errno != EEXIST) ESP_LOGW(TAG, "cannot make %s (errno %d)", AMB_HOME, errno);
+    // Only the app's own folder (review rule F-08): sounds an older version kept elsewhere are not touched; the sync
+    // downloads what AMB_DIR is missing.
     if (mkdir(AMB_DIR, 0775) != 0 && errno != EEXIST) ESP_LOGW(TAG, "cannot make %s (errno %d)", AMB_DIR, errno);
-    move_old_sounds();
     return store_ready();
 }
 
