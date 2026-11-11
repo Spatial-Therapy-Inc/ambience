@@ -11,11 +11,13 @@
 extern "C" {
 #endif
 
-// The TF card is mounted here by the app (the devkit does not mount it). The sounds live in AMB_DIR on the card.
+// The TF card is mounted here by the app (the devkit does not mount it). The app keeps to its own folder on the card,
+// named after its slug (review rule F-08); the sounds live in AMB_DIR inside it.
 #define AMB_MOUNT "/sdcard"
-#define AMB_DIR   AMB_MOUNT "/ambient"  // the card folder (matches the R2 folder name), not the app name
+#define AMB_HOME  AMB_MOUNT "/ambience"
+#define AMB_DIR   AMB_HOME "/sounds"
 
-/** Mounts the TF card if it is not mounted yet, and makes AMB_DIR. False when there is no usable card. A card that
+/** Mounts the TF card if it is not mounted yet, makes AMB_DIR and moves the sounds of older versions into it. False when there is no usable card. A card that
  *  is not FAT is left alone (never formatted). Called again later when the card may have been put in since. */
 bool store_mount(void);
 /** The directory exists and can be written. */
