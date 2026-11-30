@@ -1,8 +1,8 @@
 idf_component_register(SRCS "main.c" "library.c" "manifest.c" "ogg_opus.c" "session.c" "store.c" "fetch.c" "sync.c"
     "player.c" "ui.c" "push.c"
     INCLUDE_DIRS "."
-    REQUIRES yaykit_board lvgl__lvgl yaykit_app yaykit_key yaykit_link yaykit_ui yaykit_speak yaykit_wifi
-    PRIV_REQUIRES nvs_flash console esp_timer json mbedtls fatfs esp_driver_sdmmc)
+    REQUIRES yaykit_board lvgl__lvgl yaykit_app yaykit_key yaykit_link yaykit_ui yaykit_speak yaykit_tf yaykit_wifi
+    PRIV_REQUIRES nvs_flash console esp_timer json mbedtls)
 # The shared font partition; the app's own full install writes it too. Found through yaykit_board, wherever the
 # shared components are (this repository or the development kit).
 idf_component_get_property(board_dir yaykit_board COMPONENT_DIR)

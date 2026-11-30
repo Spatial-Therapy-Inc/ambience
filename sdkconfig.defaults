@@ -40,6 +40,8 @@ CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_0=n
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1=n
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_2=y
 CONFIG_LV_USE_QRCODE=y
+# On Wi-Fi: back on it faster after a restart (every app switch is one): ask DHCP for the last address again.
+CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
 # Boot time: the 8 MB PSRAM test costs ~420 ms on every start (each app switch is a restart).
 CONFIG_SPIRAM_MEMTEST=n
 # Development commands (yay tap|double|hold|say|launch); turn off for a release.
@@ -51,6 +53,8 @@ CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # TF card (FAT): the sounds keep their ids as file names, longer than 8.3, so long file names are on (buffers on the heap).
 CONFIG_FATFS_LFN_HEAP=y
+# yaykit_tf (the card): FatFs's buffers in PSRAM (without it the build stops).
+CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
 # Wi-Fi buffers live in internal RAM (the radio's DMA needs it): the sounds are small files over one connection, so fewer
 # than the defaults. The static receive buffers and the TX cache go from 16 and 32 to 10 and 16, the block-ack window from 16 to 6.
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10

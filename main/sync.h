@@ -1,6 +1,7 @@
 // Brings the card up to the library on the server, in its own task. A card that already has every sound needs no
 // network; without one, the sounds on the card are used as they are. What is on the card is what the last sync
-// verified (manifest.json there), so an interrupted sync simply continues next time.
+// verified (manifest.json there), and what a complete card has is the server's manifest the last sync read
+// (server.json there), so an interrupted sync continues next time.
 #pragma once
 
 #include <stdbool.h>

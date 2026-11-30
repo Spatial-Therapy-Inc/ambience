@@ -29,7 +29,7 @@
 static const char *TAG = "ambience";
 
 /** Through yaykit_app (yk_app_on_key): a short press is ours (the pages decide what it does). A hold is not used, so
- *  the system may ask 「回到 Yay 说？」 as it does for any app without a conversation. */
+ *  the system may ask 「回到主屏幕说？」 as it does for any app without a conversation. */
 static bool on_key(const yk_key_event_t *ev, void *ctx) {
     (void)ctx;
     if (ev->type != YK_KEY_TAP) return false;
@@ -37,11 +37,8 @@ static bool on_key(const yk_key_event_t *ev, void *ctx) {
     return true;
 }
 
-/** Leaving for Yay (a double click, yk_return_home): the sound stops, and Yay hears how long it played. Runs in a
- *  task of yaykit_app's, cut after YK_APP_LEAVE_MS (400 ms): keep it to writing. */
-static void on_leave(void *ctx) {
-    (void)ctx;
-    ui_leave();
+/** The sentence the buddy says back at home: how long the sound played. */
+static void leave_summary(void) {
     const int minutes = ui_played_minutes();
     if (minutes < 1) return;  // nothing worth a sentence
     const bool english = yk_app_english();
@@ -53,6 +50,18 @@ static void on_leave(void *ctx) {
     char sentence[48];
     snprintf(sentence, sizeof(sentence), english ? "Played ambience for %d minutes" : "环境音播放了 %d 分钟", minutes);
     yk_app_set_result_summary(sentence, &summary, NULL);
+}
+
+#define LEAVE_CARD_WAIT_MS 250  // what on_leave gives a write under way on the card; YK_APP_LEAVE_MS is 400
+
+/** Leaving for Tikpal (a double click, yk_return_home): the sound stops, and the buddy hears how long it played; no
+ *  write starts on the card any more, and the one under way gets a moment to close its file. Runs in a task of
+ *  yaykit_app's, cut after YK_APP_LEAVE_MS (400 ms): keep it to writing. */
+static void on_leave(void *ctx) {
+    (void)ctx;
+    ui_leave();
+    leave_summary();
+    store_leave(LEAVE_CARD_WAIT_MS);
 }
 
 static esp_err_t on_command(const char *name, const cJSON *args, cJSON *reply, const char **code, void *ctx) {
@@ -88,7 +97,7 @@ static void list_card_dir(const char *path) {
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.') continue;
-        char full[300];
+        char full[128 + 1 + sizeof(e->d_name)];  // the directory (store_dir) and a name
         snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
         struct stat st;
         printf("YK_CARD %s %ld\n", full, stat(full, &st) == 0 ? (long)st.st_size : -1L);
@@ -100,7 +109,9 @@ static void list_card_dir(const char *path) {
 
 static int card_cmd(int argc, char **argv) {
     (void)argc, (void)argv;
-    list_card_dir(AMB_DIR);  // only the app's own folder (review rule F-08)
+    char dir[128];
+    if (store_ready() && store_dir(dir, sizeof(dir))) list_card_dir(dir);  // only the app's own folder (review rule F-08)
+    else printf("YK_CARD no card\n");
     return 0;
 }
 

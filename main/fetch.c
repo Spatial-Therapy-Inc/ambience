@@ -220,7 +220,7 @@ esp_err_t fetch_text(const char *url, size_t max, char **out) {
     return ESP_OK;
 }
 
-esp_err_t fetch_file(const char *url, FILE *out, uint32_t size, const char *sha256_hex) {
+esp_err_t fetch_file(const char *url, FILE *out, uint32_t size, const char *sha256_hex, bool (*stop)(void)) {
     conn_t *c = calloc(1, sizeof(conn_t));
     if (!c) return ESP_ERR_NO_MEM;
     long length = 0;
@@ -246,6 +246,10 @@ esp_err_t fetch_file(const char *url, FILE *out, uint32_t size, const char *sha2
         }
         if (n <= 0) {
             err = ESP_FAIL;
+            break;
+        }
+        if (stop && stop()) {  // leaving: the restart is coming, so the file is closed now rather than cut
+            err = ESP_ERR_INVALID_STATE;
             break;
         }
         if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {

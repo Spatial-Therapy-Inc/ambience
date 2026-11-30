@@ -7,64 +7,87 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "driver/sdmmc_host.h"
 #include "esp_log.h"
-#include "esp_vfs_fat.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "manifest.h"
 #include "nvs.h"
 #include "session.h"
+#include "yaykit_tf.h"
 
 static const char *TAG = "ambience";
 #define NS "yk_ambience"  // the app's own NVS namespace (at most 15 characters)
 #define LIBRARY_FILE "manifest.json"
+#define SERVER_FILE "server.json"
 #define LIBRARY_TEXT_MAX (32 * 1024)
 
-// The TF card's one data line: CLK, CMD and D0 on these pins (the same board as the Tikpal firmware, where they were
-// measured). The S3's defaults are GPIO 2/4/12/13/14/15 and would collide with the screen, the I2C bus and the card's
-// own other lines, so every pin is set here, and the unused data lines are left unconnected.
-#define TF_PIN_CLK 2
-#define TF_PIN_CMD 1
-#define TF_PIN_D0  3
+static bool s_held;  // yk_tf_acquire() said yes: the card stays held while the app runs (the restart lets it go)
 
-static sdmmc_card_t *s_card;  // set while the card is mounted
+// Leaving and the card: a write starts only while the app is not leaving, and store_leave() waits for the ones under
+// way. Both under one lock, so no write starts between store_leave()'s flag and its wait.
+static portMUX_TYPE s_card_lock = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool s_leaving;
+static volatile int s_writers;
+
+bool store_write_begin(void) {
+    portENTER_CRITICAL(&s_card_lock);
+    const bool ok = !s_leaving;
+    if (ok) s_writers++;
+    portEXIT_CRITICAL(&s_card_lock);
+    return ok;
+}
+
+void store_write_end(void) {
+    portENTER_CRITICAL(&s_card_lock);
+    if (s_writers > 0) s_writers--;
+    portEXIT_CRITICAL(&s_card_lock);
+}
+
+bool store_leaving(void) { return s_leaving; }
+
+void store_leave(int wait_ms) {
+    portENTER_CRITICAL(&s_card_lock);
+    s_leaving = true;
+    portEXIT_CRITICAL(&s_card_lock);
+    const int64_t until = esp_timer_get_time() + (int64_t)wait_ms * 1000;
+    while (s_writers > 0 && esp_timer_get_time() < until) vTaskDelay(pdMS_TO_TICKS(10));
+    if (s_writers > 0) ESP_LOGW(TAG, "leaving with a write to the card still open");
+}
+
+bool store_dir(char *out, size_t size) { return yk_tf_path(AMB_SOUNDS, out, size) == ESP_OK; }
 
 bool store_mount(void) {
-    if (s_card) return store_ready();
-    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
-    host.flags &= ~(SDMMC_HOST_FLAG_8BIT | SDMMC_HOST_FLAG_4BIT | SDMMC_HOST_FLAG_DDR);  // one line only
-    sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
-    slot.width = 1;
-    slot.clk = TF_PIN_CLK;
-    slot.cmd = TF_PIN_CMD;
-    slot.d0 = TF_PIN_D0;
-    slot.d1 = slot.d2 = slot.d3 = slot.d4 = slot.d5 = slot.d6 = slot.d7 = GPIO_NUM_NC;
-    slot.cd = SDMMC_SLOT_NO_CD;
-    slot.wp = SDMMC_SLOT_NO_WP;
-    slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
-    const esp_vfs_fat_mount_config_t mount = {.format_if_mount_failed = false, .max_files = 4, .allocation_unit_size = 0};
-    sdmmc_card_t *card = NULL;
-    const esp_err_t err = esp_vfs_fat_sdmmc_mount(AMB_MOUNT, &host, &slot, &mount, &card);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "no TF card (%s)", esp_err_to_name(err));
-        return false;
+    if (!s_held) {
+        const esp_err_t err = yk_tf_acquire();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "no TF card (%s)", esp_err_to_name(err));
+            return false;
+        }
+        s_held = true;
+        ESP_LOGI(TAG, "TF card held: %s", yk_tf_dir() ? yk_tf_dir() : "?");
     }
-    s_card = card;
-    ESP_LOGI(TAG, "TF card mounted: %u MB", (unsigned)(card->csd.capacity / 2048));  // sectors of 512 bytes
-    if (mkdir(AMB_HOME, 0775) != 0 && errno != EEXIST) ESP_LOGW(TAG, "cannot make %s (errno %d)", AMB_HOME, errno);
-    // Only the app's own folder (review rule F-08): sounds an older version kept elsewhere are not touched; the sync
-    // downloads what AMB_DIR is missing.
-    if (mkdir(AMB_DIR, 0775) != 0 && errno != EEXIST) ESP_LOGW(TAG, "cannot make %s (errno %d)", AMB_DIR, errno);
+    char dir[128];
+    if (!store_dir(dir, sizeof(dir))) return false;
+    // Only the app's own directory (review rule F-08): sounds an older version kept elsewhere are not touched; the sync
+    // downloads what AMB_SOUNDS is missing.
+    if (store_write_begin()) {
+        if (mkdir(dir, 0775) != 0 && errno != EEXIST) ESP_LOGW(TAG, "cannot make %s (errno %d)", dir, errno);
+        store_write_end();
+    }
     return store_ready();
 }
 
 bool store_ready(void) {
+    char dir[128];
     struct stat st;
-    return stat(AMB_DIR, &st) == 0 && S_ISDIR(st.st_mode);
+    return s_held && store_dir(dir, sizeof(dir)) && stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 bool store_path(const char *name, char *out, size_t size) {
-    const int n = snprintf(out, size, "%s/%s", AMB_DIR, name);
-    return n > 0 && (size_t)n < size;
+    char rel[96];
+    const int n = snprintf(rel, sizeof(rel), "%s/%s", AMB_SOUNDS, name);
+    return n > 0 && (size_t)n < sizeof(rel) && yk_tf_path(rel, out, size) == ESP_OK;
 }
 
 bool store_sound_path(const char *id, lib_part_t part, bool partial, char *out, size_t size) {
@@ -73,10 +96,11 @@ bool store_sound_path(const char *id, lib_part_t part, bool partial, char *out, 
     return store_path(name, out, size);
 }
 
-void store_load_library(lib_t *out) {
+/** A library file of the card (the kept sounds, or the server's copy). An empty library when there is none. */
+static void load_lib_file(const char *file, lib_t *out) {
     memset(out, 0, sizeof(*out));
     char path[128];
-    if (!store_path(LIBRARY_FILE, path, sizeof(path))) return;
+    if (!store_path(file, path, sizeof(path))) return;
     FILE *f = fopen(path, "rb");
     if (!f) return;
     // A manifest of 25 sounds with three files each is about 12 KB: the buffer comes from PSRAM (malloc takes it there).
@@ -84,45 +108,56 @@ void store_load_library(lib_t *out) {
     const size_t n = text ? fread(text, 1, LIBRARY_TEXT_MAX - 1, f) : 0;
     fclose(f);
     if (!text) {
-        ESP_LOGW(TAG, "no memory to read the library");
+        ESP_LOGW(TAG, "no memory to read %s", file);
         return;
     }
     text[n] = '\0';
     if (manifest_parse(text, out) < 0) {
-        ESP_LOGW(TAG, "library on the card is not a manifest; starting empty");
+        ESP_LOGW(TAG, "%s on the card is not a manifest; starting empty", file);
         memset(out, 0, sizeof(*out));
     }
     free(text);
 }
 
-bool store_save_library(const lib_t *lib) {
+/** Writes a library file through a temporary file, so a cut-off write never leaves half a manifest. */
+static bool save_lib_file(const char *file, const lib_t *lib) {
     char path[128], tmp[136];
-    if (!store_path(LIBRARY_FILE, path, sizeof(path))) return false;
+    if (!store_path(file, path, sizeof(path))) return false;
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     char *text = manifest_print(lib);
     if (!text) return false;
-    // No fsync (fclose() reports a failed write). FAT's rename does not replace a file, so the old one goes first.
-    remove(tmp);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) {
-        ESP_LOGW(TAG, "library: cannot write %s (errno %d)", tmp, errno);
+    if (!store_write_begin()) {  // leaving: the last saved copy stays as it is
         free(text);
         return false;
     }
-    const bool written = fputs(text, f) >= 0;
-    const bool closed = fclose(f) == 0;
+    // No fsync (fclose() reports a failed write). FAT's rename does not replace a file, so the old one goes first.
+    remove(tmp);
+    FILE *f = fopen(tmp, "wb");
+    bool ok = f != NULL;
+    if (!ok) ESP_LOGW(TAG, "%s: cannot write %s (errno %d)", file, tmp, errno);
+    if (ok) {
+        const bool written = fputs(text, f) >= 0;
+        const bool closed = fclose(f) == 0;
+        ok = written && closed;
+        if (!ok) ESP_LOGW(TAG, "%s: write failed (errno %d)", file, errno);
+    }
+    if (ok) {
+        remove(path);
+        ok = rename(tmp, path) == 0;
+        if (!ok) ESP_LOGW(TAG, "%s: rename failed (errno %d)", file, errno);
+    }
+    store_write_end();
     free(text);
-    if (!written || !closed) {
-        ESP_LOGW(TAG, "library: write failed (errno %d)", errno);
-        return false;
-    }
-    remove(path);
-    if (rename(tmp, path) != 0) {
-        ESP_LOGW(TAG, "library: rename failed (errno %d)", errno);
-        return false;
-    }
-    return true;
+    return ok;
 }
+
+void store_load_library(lib_t *out) { load_lib_file(LIBRARY_FILE, out); }
+
+bool store_save_library(const lib_t *lib) { return save_lib_file(LIBRARY_FILE, lib); }
+
+void store_load_server(lib_t *out) { load_lib_file(SERVER_FILE, out); }
+
+bool store_save_server(const lib_t *lib) { return save_lib_file(SERVER_FILE, lib); }
 
 /** Opens the app's NVS namespace; *ok false when it cannot be opened (the app then runs without saved settings). */
 static nvs_handle_t open_ns(nvs_open_mode_t mode, bool *ok) {

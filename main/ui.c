@@ -48,6 +48,8 @@ static bool s_alerted;                       // the rim has flashed for the last
 static bool s_fading;                        // the sound is fading over the last half minute
 
 static lib_t *s_lib;              // what can be played: the card's copy of the library (PSRAM)
+static int s_saved_step = -1;     // the duration and the sound NVS holds (save_choice() writes only a change)
+static char s_saved_id[LIB_ID_MAX];
 static int s_index;               // the sound selected on the browse page
 static int s_step;                // the duration's dial step (AMB_DURATION_*)
 static float s_dial_deg;          // the finger's angle on the rim at the last move
@@ -169,6 +171,7 @@ static void reload_library(void) {
     s_index = 0;
     char id[LIB_ID_MAX];
     if (store_last_sound(id, sizeof(id))) {
+        snprintf(s_saved_id, sizeof(s_saved_id), "%s", id);  // what NVS holds: not written again unless it changes
         for (int i = 0; i < s_lib->count; i++) {
             if (!strcmp(s_lib->sounds[i].id, id)) s_index = i;
         }
@@ -235,6 +238,19 @@ static void note_activity(void) {
 
 static void show_end_time(void);
 
+/** The sound and the duration the person chose, kept in NVS for the next open. Written when a sound starts playing
+ *  and when the app is left, never on each swipe or turn of the dial (review rule F-06), and only what changed. */
+static void save_choice(void) {
+    if (s_step != s_saved_step) {
+        store_save_duration(s_step);
+        s_saved_step = s_step;
+    }
+    if (s_lib && s_lib->count && strcmp(s_lib->sounds[s_index].id, s_saved_id)) {
+        store_save_last_sound(s_lib->sounds[s_index].id);
+        snprintf(s_saved_id, sizeof(s_saved_id), "%s", s_lib->sounds[s_index].id);
+    }
+}
+
 static void enter_playing(void) {
     if (!s_lib->count) return;
     char path[160];
@@ -246,7 +262,7 @@ static void enter_playing(void) {
     s_alerted = s_fading = false;
     s_page = PAGE_PLAYING;
     if (!player_playing(path)) player_play(path);
-    store_save_last_sound(s_lib->sounds[s_index].id);
+    save_choice();
     show_page();
     show_end_time();
 }
@@ -295,7 +311,6 @@ static void back_to_browse(void) {
 static void change_sound(int step) {
     if (s_page != PAGE_BROWSE || !s_lib->count) return;
     s_index = amb_next_index(s_index, s_lib->count, step);
-    store_save_last_sound(s_lib->sounds[s_index].id);
     preview();
     refresh();
 }
@@ -363,7 +378,6 @@ static void on_touch(lv_event_t *e) {
         s_press.active = false;
         if (s_press.dialing) {
             s_dial_until_us = now_us() + DIAL_SHOW_US;
-            store_save_duration(s_step);
             refresh();
             return;
         }
@@ -548,7 +562,7 @@ void ui_build(lv_obj_t *screen, bool english) {
 
     s_lib = heap_caps_calloc(1, sizeof(*s_lib), MALLOC_CAP_SPIRAM);
     ESP_ERROR_CHECK(s_lib ? ESP_OK : ESP_ERR_NO_MEM);
-    s_step = store_duration();
+    s_step = s_saved_step = store_duration();
     reload_library();
     s_page = PAGE_BROWSE;
     s_activity_us = now_us();
@@ -565,6 +579,7 @@ void ui_leave(void) {
     player_stop();
     if (s_start_us) s_last_played_us = now_us() - s_start_us;
     s_start_us = 0;
+    save_choice();
 }
 
 int ui_played_minutes(void) { return (int)((s_last_played_us + 30LL * 1000 * 1000) / (60LL * 1000 * 1000)); }

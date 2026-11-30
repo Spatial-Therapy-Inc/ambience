@@ -1,7 +1,7 @@
 {
   "slug": "ambience",
   "kind": "extension",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "name": {
     "zh": "环境音",
     "en": "Ambience"
@@ -10,9 +10,15 @@
     "tikpal-r1"
   ],
   "layout": "yaykit-v1",
-  "minYay": "0.1.14",
-  "apiLevel": 4,
+  "minYay": "0.3.1",
+  "apiLevel": 7,
   "capabilities": {},
+  "permissions": {
+    "device": [
+      "speaker",
+      "tf_card"
+    ]
+  },
   "launch": {
     "summary": {
       "zh": "环境音：选一段声音先听听，定好时长，到点自动回到主屏。",
@@ -56,8 +62,8 @@
       {
         "data": "usage",
         "why": {
-          "zh": "离开时把这次听了几分钟告诉 Yay",
-          "en": "When you leave, tells Yay how many minutes you listened"
+          "zh": "离开时把这次听了几分钟告诉伙伴",
+          "en": "When you leave, tells your buddy how many minutes you listened"
         }
       }
     ]

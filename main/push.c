@@ -76,13 +76,19 @@ static int cmd_sound_put(int argc, char **argv) {
         printf("PUT_ERR offset %ld\n", have);  // the host goes on from here
         return 1;
     }
+    if (!store_write_begin()) {  // leaving: nothing new starts on the card
+        printf("PUT_ERR leaving\n");
+        return 1;
+    }
     FILE *f = fopen(path, offset == 0 ? "wb" : "ab");
     if (!f) {
+        store_write_end();
         printf("PUT_ERR open\n");
         return 1;
     }
     const bool ok = fwrite(raw, 1, rawlen, f) == rawlen && fflush(f) == 0 && fsync(fileno(f)) == 0;
     fclose(f);
+    store_write_end();
     if (!ok) {
         printf("PUT_ERR write\n");
         return 1;
@@ -107,15 +113,22 @@ static int cmd_sound_put_end(int argc, char **argv) {
         return 1;
     }
     const unsigned long size = strtoul(argv[2], NULL, 10);
+    if (!store_write_begin()) {  // leaving: nothing new starts on the card
+        printf("PUT_ERR leaving\n");
+        return 1;
+    }
     struct stat st;
     if (stat(tmp, &st) != 0 || (unsigned long)st.st_size != size) {
         remove(tmp);
+        store_write_end();
         printf("PUT_ERR size %lu\n", size);
         return 1;
     }
     remove(final);
-    if (rename(tmp, final) != 0) {
-        remove(tmp);
+    const bool renamed = rename(tmp, final) == 0;
+    if (!renamed) remove(tmp);
+    store_write_end();
+    if (!renamed) {
         printf("PUT_ERR rename\n");
         return 1;
     }

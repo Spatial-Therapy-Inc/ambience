@@ -53,6 +53,10 @@ typedef struct {
 /** What a sync has to do to turn `have` into `want`. A sound whose SHA-256 changed counts as not kept. */
 void lib_plan(const lib_t *want, const lib_t *have, lib_plan_t *plan);
 
+/** `have` has every sound of `want` (not empty), each with the same files: nothing is left to download. A library
+ *  that has only some of the sounds (a first download cut short, a sound that failed) is not complete. */
+bool lib_covers(const lib_t *want, const lib_t *have);
+
 #ifdef __cplusplus
 }
 #endif

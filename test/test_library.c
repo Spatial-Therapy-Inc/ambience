@@ -89,6 +89,20 @@ int main(void) {
     assert(plan.downloads == 1);
     printf("ok: a changed picture counts\n");
 
+    // Complete only against the server's whole manifest (the device test of 0.1.8): a first download cut short after
+    // one sound left a library of that one sound, which used to count as complete, so the rest never came down.
+    lib_t partial = {0};
+    add(&partial, "rain", 100, 'a');
+    assert(!lib_covers(&want, &partial));  // wind is missing: go to the network
+    assert(lib_covers(&want, &want));      // every sound kept
+    lib_t nothing_read = {0};
+    assert(!lib_covers(&nothing_read, &want));  // the server's manifest never read: not known to be complete
+    assert(!lib_covers(&picture_changed, &want) && !lib_covers(&want, &picture_changed));  // a changed file counts
+    lib_t more = want;
+    add(&more, "sea", 300, 'd');
+    assert(lib_covers(&want, &more));  // an extra sound on the card does not make it incomplete
+    printf("ok: complete only with every sound of the server\n");
+
     // The names on the card and on the server.
     assert(strcmp(lib_part_suffix(LIB_PART_AUDIO), ".opus") == 0);
     assert(strcmp(lib_part_suffix(LIB_PART_IMAGE), ".bin") == 0);

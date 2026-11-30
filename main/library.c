@@ -63,3 +63,10 @@ void lib_plan(const lib_t *want, const lib_t *have, lib_plan_t *plan) {
         plan->stale[i] = find_index(want, have->sounds[i].id) < 0;
     }
 }
+
+bool lib_covers(const lib_t *want, const lib_t *have) {
+    if (!want->count) return false;  // never read the server's manifest: nothing says the card is complete
+    lib_plan_t plan;
+    lib_plan(want, have, &plan);
+    return plan.downloads == 0;
+}

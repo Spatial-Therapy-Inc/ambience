@@ -94,6 +94,7 @@ static bool files_present(const lib_sound_t *s) {
 
 /** Removes every file of a sound (its temporary copies too). */
 static void remove_sound_files(const char *id) {
+    if (!store_write_begin()) return;  // leaving: the next sync removes them
     char path[160];
     for (int p = 0; p < LIB_PARTS; p++) {
         store_sound_path(id, (lib_part_t)p, false, path, sizeof(path));
@@ -101,6 +102,7 @@ static void remove_sound_files(const char *id) {
         store_sound_path(id, (lib_part_t)p, true, path, sizeof(path));
         remove(path);
     }
+    store_write_end();
 }
 
 /** Keeps what is already right, removes what is no longer published or has changed, and writes the plan's state. */
@@ -125,21 +127,25 @@ static bool download_part(const lib_sound_t *s, lib_part_t part) {
     snprintf(url, sizeof(url), "%s%s%s", AMB_BASE_URL, s->id, lib_part_suffix(part));
     store_sound_path(s->id, part, true, tmp, sizeof(tmp));
     store_sound_path(s->id, part, false, final, sizeof(final));
+    if (!store_write_begin()) return false;  // leaving: nothing new starts on the card
     FILE *f = fopen(tmp, "wb");
-    if (!f) return false;
-    const esp_err_t err = fetch_file(url, f, s->file[part].size, s->file[part].sha256);
+    if (!f) {
+        store_write_end();
+        return false;
+    }
+    const esp_err_t err = fetch_file(url, f, s->file[part].size, s->file[part].sha256, store_leaving);
     const bool closed = fclose(f) == 0;
-    if (err != ESP_OK || !closed) {
+    bool kept = err == ESP_OK && closed;
+    if (!kept) {
         ESP_LOGW(TAG, "%s%s not kept (%s)", s->id, lib_part_suffix(part), esp_err_to_name(err));
-        remove(tmp);
-        return false;
+        if (!store_leaving()) remove(tmp);  // leaving: the .part stays, and the next download writes over it
+    } else {
+        remove(final);
+        kept = rename(tmp, final) == 0;
+        if (!kept) remove(tmp);
     }
-    remove(final);
-    if (rename(tmp, final) != 0) {
-        remove(tmp);
-        return false;
-    }
-    return true;
+    store_write_end();
+    return kept;
 }
 
 /** Downloads the three files of one sound; the library on the card lists it only once all three are verified. */
@@ -155,11 +161,15 @@ static bool download(const lib_sound_t *s) {
     return store_save_library(&s_libs->next);
 }
 
-/** True when the card's library lists sounds and every file of them is on the card: nothing to download. */
-static bool card_complete(const lib_t *lib) {
-    if (!lib->count) return false;
-    for (int i = 0; i < lib->count; i++) {
-        if (!files_present(&lib->sounds[i])) return false;
+/** True when the card has every sound of the server's manifest as the last sync read it (server.json), each listed in
+ *  the card's library with all its files there: nothing to download, so no network. Checked against the server's copy,
+ *  not only the sounds kept so far: a first download cut short (the app left, the power went, a file stalled) leaves
+ *  a library of some of the sounds, which is not complete, and the next open goes on downloading the rest. */
+static bool card_complete(const lib_t *have) {
+    store_load_server(&s_libs->want);  // want is read from the server again when this is false
+    if (!lib_covers(&s_libs->want, have)) return false;
+    for (int i = 0; i < s_libs->want.count; i++) {
+        if (!files_present(&s_libs->want.sounds[i])) return false;
     }
     return true;
 }
@@ -198,6 +208,9 @@ static void run_sync(void) {
         s_phase = SYNC_FAILED;
         return;
     }
+    // What a complete card has, for the next open to judge by without the network (card_complete). Saved before any
+    // download, so a sync cut short is known to be short.
+    if (!store_save_server(&s_libs->want)) ESP_LOGW(TAG, "server manifest not kept: the next open checks again");
     lib_plan(&s_libs->want, &s_libs->have, &s_plan);
     // The card's list is a shortcut, not the truth: a sound it lists is kept only while its files are there with the
     // right sizes, and a sound it does not list (copied by hand, say) is kept when its files match the hashes.
@@ -220,7 +233,7 @@ static void run_sync(void) {
     s_phase = SYNC_DOWNLOADING;
     s_done = 0;
     s_total = s_plan.downloads * LIB_PARTS;  // progress counts files: a sound is three of them
-    for (int i = 0; i < s_libs->want.count; i++) {
+    for (int i = 0; i < s_libs->want.count && !store_leaving(); i++) {
         if (s_plan.keep[i]) continue;
         if (!download(&s_libs->want.sounds[i])) s_failures++;
     }
