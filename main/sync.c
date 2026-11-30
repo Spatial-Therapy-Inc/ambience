@@ -22,6 +22,7 @@ static const char *TAG = "ambience";
 #define MANIFEST_WAIT_MS 20000
 #define MANIFEST_MAX (64 * 1024)
 #define TASK_STACK 12288
+#define HELPER_STACK 6144  // internal RAM, for the moment it runs (on_internal_stack)
 
 // The three libraries are on the heap (PSRAM): 32 sounds of three files are about 11 KB each, too much for the internal
 // RAM. Made once, in sync_start(), before the task runs.
@@ -161,6 +162,36 @@ static bool download(const lib_sound_t *s) {
     return store_save_library(&s_libs->next);
 }
 
+/** What on_internal_stack() runs, and how it came out. */
+typedef struct {
+    bool (*fn)(void);
+    bool result;
+    TaskHandle_t waiter;
+} helper_t;
+
+static void helper_task(void *arg) {
+    helper_t *h = arg;
+    h->result = h->fn();
+    xTaskNotifyGive(h->waiter);
+    vTaskDelete(NULL);
+}
+
+/** fn() on a short-lived task whose stack is in internal RAM (xTaskCreate's always is), waited for. The sync task's
+ *  stack is in PSRAM, and nothing that reads or writes the flash may run on such a stack: the cache is off meanwhile,
+ *  and ESP-IDF asserts (esp_task_stack_is_sane_cache_disabled). yk_wifi_start() reads NVS (the saved networks) from
+ *  development kit 1.13 on, and holding the card may too: both go through here. */
+static bool on_internal_stack(bool (*fn)(void)) {
+    helper_t h = {.fn = fn, .result = false, .waiter = xTaskGetCurrentTaskHandle()};
+    if (xTaskCreate(helper_task, "amb_help", HELPER_STACK, &h, 4, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "no helper task");
+        return false;
+    }
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    return h.result;
+}
+
+static bool wifi_start(void) { return yk_wifi_start() == ESP_OK; }
+
 /** True when the card has every sound of the server's manifest as the last sync read it (server.json), each listed in
  *  the card's library with all its files there: nothing to download, so no network. Checked against the server's copy,
  *  not only the sounds kept so far: a first download cut short (the app left, the power went, a file stalled) leaves
@@ -176,7 +207,7 @@ static bool card_complete(const lib_t *have) {
 
 static void run_sync(void) {
     s_failures = 0;
-    if (!store_mount()) {  // the card may have been put in since the start
+    if (!store_ready() && !on_internal_stack(store_mount)) {  // the card may have been put in since the start
         s_phase = SYNC_NO_STORAGE;
         return;
     }
@@ -187,7 +218,7 @@ static void run_sync(void) {
         return;
     }
     s_phase = SYNC_WAITING_NET;
-    if (yk_wifi_start() != ESP_OK || !yk_wifi_wait_connected(WIFI_WAIT_MS)) {
+    if (!on_internal_stack(wifi_start) || !yk_wifi_wait_connected(WIFI_WAIT_MS)) {
         s_phase = SYNC_DONE;  // no network: the sounds on the card still play, and nothing is judged a failure
         return;
     }
