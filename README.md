@@ -14,10 +14,10 @@ Yay 圆屏上的环境声（Yaykit 扩展固件）。声音从 `https://file.tik
 | `main/ogg_opus.c` | 读 Ogg Opus 文件的 Opus 包，单声道（纯 C，主机测试） |
 | `main/session.c` | 时长、倒计时、拨盘的档位（纯 C，主机测试） |
 | `main/fetch.c` | HTTPS 下载：边下边算 SHA-256，对不上就不要 |
-| `main/sync.c` | 开机时和服务器对一次：下新的、换掉改了的、删掉不要的 |
+| `main/sync.c` | 卡上缺声音时和服务器对一次：下新的、换掉改了的、删掉不要的；断了下次接着下 |
 | `main/player.c` | 一个任务把 Opus 包喂给扬声器，循环播放 |
 | `main/ui.c` | 预览页、播放页、边缘环、侧键 |
-| `main/store.c` | TF 卡的挂载（`store_mount`，SDMMC 一根数据线）、文件放哪（`AMB_DIR`）、NVS |
+| `main/store.c` | 经 `yaykit_tf` 拿卡（`store_mount`）、文件放哪（`AMB_SOUNDS`）、离开时停写、NVS |
 
 ## 资源
 
@@ -34,9 +34,11 @@ Yay 圆屏上的环境声（Yaykit 扩展固件）。声音从 `https://file.tik
 
 ## 存储
 
-应用自己挂载 TF 卡（开发包不挂）：SDMMC 一根数据线，CLK=2、CMD=1、D0=3，和 Tikpal 固件是同一块板子。卡从不格式化：不是 FAT 的卡挂不上，屏幕显示「读不到 TF 卡」。挂载在开机时做，同步时再试一次。
+TF 卡只经开发包的 `yaykit_tf`（开发包 1.10 起，审核规则 F-08）：开机时 `yk_tf_acquire()` 拿住卡，应用开着就一直拿着；声音放在应用自己的目录 `apps/ambience/sounds/`（`yk_tf_path("sounds/…")` 拼路径，代码里不写 `/sdcard`）。
 
-**还没在真机上验证**：引脚是从 Tikpal 固件的 `sd_card_manager.cc` 抄来的，要用一张卡在圆屏上确认能挂上。
+- `manifest.json`：已经下好、核过的声音；`server.json`：上次从服务器读到的完整清单，下没下齐对照它判断，所以中途断了下次打开接着下。
+- 插电脑当 U 盘时 `apps/` 是隐藏、只读的，从电脑上拷不进去；只能联网下载，开发时也可以用 `tools/push_sounds.py` 经 USB 推（开发包 1.13 下串口收快了会丢字，很慢）。
+- 0.1.8 及以前的版本放在卡根目录的 `ambience/sounds`（更早是 `ambient/`），新版不读也不碰，换版本后会重新下载一次。
 
 ## 还没接通的
 
@@ -44,7 +46,7 @@ Yay 圆屏上的环境声（Yaykit 扩展固件）。声音从 `https://file.tik
 
 ## 内存
 
-- **下载声音时**（第一次打开，或者卡上缺声音时）：内部 RAM 从 ready 起最低约 45,500 字节（`./kit info` 的 `heap.internalMinSinceReady`，0.1.9 在测试机上从空目录开始下载时量的），在 40,000 的底线以上、60,000 以下。
+- **下载声音时**（第一次打开，或者卡上缺声音时）：内部 RAM 从 ready 起最低约 44,000 字节（`./kit info` 的 `heap.internalMinSinceReady`，0.1.9 在测试机上下载时量了两次：45,535、44,235），在 40,000 的底线以上、60,000 以下。
 - **为什么低于 60,000**：
   - Wi-Fi 驱动的收发缓冲要放内部 RAM（射频 DMA 要用），已经比默认少：静态收缓冲 10 个、发送缓存 16 个；
   - 下载时开着一条 HTTPS 连接；TLS 和 Wi-Fi、lwIP 的大缓冲已经放进 PSRAM（`CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC`、`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`），剩下的那部分只能在内部 RAM；
