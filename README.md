@@ -42,6 +42,16 @@ Yay 圆屏上的环境声（Yaykit 扩展固件）。声音从 `https://file.tik
 
 - **资源清单**：`https://file.tikpal.io/Ambient/manifest.json` 已上传到 R2（`Ambient/`）。没有清单就没有声音。
 
+## 内存
+
+- **下载声音时**（第一次打开，或者卡上缺声音时）：内部 RAM 从 ready 起最低约 45,500 字节（`./kit info` 的 `heap.internalMinSinceReady`，0.1.9 在测试机上从空目录开始下载时量的），在 40,000 的底线以上、60,000 以下。
+- **为什么低于 60,000**：
+  - Wi-Fi 驱动的收发缓冲要放内部 RAM（射频 DMA 要用），已经比默认少：静态收缓冲 10 个、发送缓存 16 个；
+  - 下载时开着一条 HTTPS 连接；TLS 和 Wi-Fi、lwIP 的大缓冲已经放进 PSRAM（`CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC`、`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`），剩下的那部分只能在内部 RAM；
+  - 起 Wi-Fi 那一下有一个 6 KB 栈的临时任务：`yk_wifi_start()` 要读 NVS，不能在 PSRAM 栈上调（开发包 1.13）；
+  - 读写卡时 `yaykit_tf` 另占约 5 KB。
+- **声音齐了以后**：不联网，内部 RAM 宽裕得多（0.1.8 量的是 108,635）。
+
 ## 开发
 
 ```bash
