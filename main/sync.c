@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "fetch.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "library.h"
 #include "manifest.h"
@@ -35,6 +36,10 @@ static lib_plan_t s_plan;
 static volatile sync_phase_t s_phase;
 static volatile int s_done, s_total, s_failures;
 static bool s_started;
+// The sounds verified on the card (s_libs->next), for the screen to take as each one comes down: changed only under the
+// lock, and s_added goes up after each sound is added.
+static SemaphoreHandle_t s_next_lock;
+static volatile int s_added;
 
 /** The file's SHA-256 is the manifest's (and its size too): a file copied by hand is as good as a download. */
 static bool file_matches(const char *path, const lib_file_t *f) {
@@ -108,6 +113,7 @@ static void remove_sound_files(const char *id) {
 
 /** Keeps what is already right, removes what is no longer published or has changed, and writes the plan's state. */
 static void prepare(void) {
+    xSemaphoreTake(s_next_lock, portMAX_DELAY);
     memset(&s_libs->next, 0, sizeof(s_libs->next));
     for (int i = 0; i < s_libs->have.count; i++) {
         if (s_plan.stale[i]) remove_sound_files(s_libs->have.sounds[i].id);
@@ -119,6 +125,7 @@ static void prepare(void) {
             remove_sound_files(s_libs->want.sounds[i].id);  // changed: the old copies are no good any more
         }
     }
+    xSemaphoreGive(s_next_lock);
     store_save_library(&s_libs->next);
 }
 
@@ -158,7 +165,10 @@ static bool download(const lib_sound_t *s) {
         }
         s_done++;
     }
+    xSemaphoreTake(s_next_lock, portMAX_DELAY);
     s_libs->next.sounds[s_libs->next.count++] = *s;
+    xSemaphoreGive(s_next_lock);
+    s_added++;  // the screen can show it now
     return store_save_library(&s_libs->next);
 }
 
@@ -261,9 +271,11 @@ static void run_sync(void) {
         s_phase = SYNC_DONE;
         return;
     }
+    // Progress counts the whole library's files (a sound is three of them), the ones already on the card too: a
+    // download that goes on from last time starts where it stopped, not at nought. Set before the phase says so.
+    s_total = s_libs->want.count * LIB_PARTS;
+    s_done = (s_libs->want.count - s_plan.downloads) * LIB_PARTS;
     s_phase = SYNC_DOWNLOADING;
-    s_done = 0;
-    s_total = s_plan.downloads * LIB_PARTS;  // progress counts files: a sound is three of them
     for (int i = 0; i < s_libs->want.count && !store_leaving(); i++) {
         if (s_plan.keep[i]) continue;
         if (!download(&s_libs->want.sounds[i])) s_failures++;
@@ -282,7 +294,8 @@ void sync_start(void) {
     if (s_started) return;
     s_started = true;
     s_libs = heap_caps_calloc(1, sizeof(*s_libs), MALLOC_CAP_SPIRAM);
-    if (!s_libs) {
+    s_next_lock = xSemaphoreCreateMutex();
+    if (!s_libs || !s_next_lock) {
         s_phase = SYNC_FAILED;
         ESP_LOGE(TAG, "no memory for the library");
         return;
@@ -302,3 +315,13 @@ void sync_progress(int *done, int *total) {
 }
 
 int sync_failures(void) { return s_failures; }
+
+bool sync_sounds_since(int *seen, lib_t *out) {
+    const int added = s_added;
+    if (added == *seen || !s_libs || !s_next_lock) return false;
+    xSemaphoreTake(s_next_lock, portMAX_DELAY);
+    *out = s_libs->next;
+    xSemaphoreGive(s_next_lock);
+    *seen = added;
+    return true;
+}

@@ -6,6 +6,8 @@
 
 #include <stdbool.h>
 
+#include "library.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -24,10 +26,15 @@ typedef enum {
 void sync_start(void);
 
 sync_phase_t sync_phase(void);
-/** Files downloaded so far, and how many files this sync needs (three per sound). */
+/** The library's files on the card so far, and all of its files (three per sound): the sounds kept from last time
+ *  count as done, so a download that goes on starts where it stopped. */
 void sync_progress(int *done, int *total);
 /** Downloads that failed in the last sync (each is tried again on the next launch). */
 int sync_failures(void);
+
+/** While it downloads: when a sound has come down since `*seen` (0 at first), copies the sounds verified on the card
+ *  into `out` (the same list manifest.json gets), moves `*seen` on and returns true. Any task; the copy is about 11 KB. */
+bool sync_sounds_since(int *seen, lib_t *out);
 
 #ifdef __cplusplus
 }

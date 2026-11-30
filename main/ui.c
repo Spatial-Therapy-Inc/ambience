@@ -66,7 +66,8 @@ static bool s_dimmed;
 static int64_t s_activity_us;
 static int64_t s_dial_until_us;
 static sync_phase_t s_phase_seen = (sync_phase_t)-1;
-static char s_status_text[48];
+static char s_status_text[96], s_detail_text[96];  // what the two lines under the name say now
+static int s_sounds_seen;         // sync_sounds_since(): the sounds come down so far that the list has
 static volatile bool s_key_flag;
 static yk_rim_mode_t s_rim_mode = YK_RIM_OFF;
 static int s_rim_value = -1;
@@ -178,6 +179,15 @@ static void reload_library(void) {
     }
 }
 
+/** After the list of sounds changed: back on the sound with this id when it is still there ("" or gone: what
+ *  reload_library() chose, or the first). */
+static void reselect(const char *id) {
+    for (int i = 0; id[0] && i < s_lib->count; i++) {
+        if (!strcmp(s_lib->sounds[i].id, id)) s_index = i;
+    }
+    if (s_index >= s_lib->count) s_index = 0;
+}
+
 /** The selected sound on the browse page: its preview picture, and its sound played as the preview. */
 static void preview(void) {
     show_browse_picture();
@@ -185,16 +195,37 @@ static void preview(void) {
     if (sound_file(s_index, LIB_PART_AUDIO, path, sizeof(path))) player_play(path);
 }
 
-/** The status line under the browse page: what the sync is doing, or what is missing. */
+/** The line under the name: how long it will play; while the library downloads (and the dial is not being turned),
+ *  how far the download has got, counted in sounds of the whole library, so a download that goes on from last time
+ *  starts where it stopped. */
+static void refresh_detail(void) {
+    char text[sizeof(s_detail_text)];
+    const bool dialing = s_press.dialing || now_us() < s_dial_until_us;
+    if (sync_phase() == SYNC_DOWNLOADING && !dialing) {
+        int done = 0, total = 0;
+        sync_progress(&done, &total);
+        snprintf(text, sizeof(text), s_english ? "Downloaded %d of %d sounds · slow" : "声音已下 %d/%d，全部下完要很久",
+                 done / LIB_PARTS, total / LIB_PARTS);
+    } else {
+        snprintf(text, sizeof(text), s_english ? "Timer: %d min · Turn the dial to change" : "时长 %d 分钟 · 转动外圈调整",
+                 amb_duration_minutes(s_step));
+    }
+    if (strcmp(text, s_detail_text)) {
+        strcpy(s_detail_text, text);
+        lv_label_set_text(s_detail, text);
+    }
+}
+
+/** The status line under the browse page: what the sync is doing, or what is missing. While it downloads: the 25
+ *  sounds take long, so it is best left on at night, and a download cut short goes on next time, not from the start. */
 static void refresh_status(void) {
+    refresh_detail();
     const sync_phase_t phase = sync_phase();
     char text[sizeof(s_status_text)] = "";
     if (phase == SYNC_NO_STORAGE) {
         snprintf(text, sizeof(text), "%s", T("读不到 TF 卡", "Can't read the SD card"));
     } else if (phase == SYNC_DOWNLOADING) {
-        int done = 0, total = 0;
-        sync_progress(&done, &total);
-        snprintf(text, sizeof(text), s_english ? "Downloading %d of %d" : "正在下载 %d/%d", done, total);
+        snprintf(text, sizeof(text), "%s", T("晚上不用时开着下 · 断了接着下", "Best overnight · it resumes"));
     } else if (!s_lib->count && (phase == SYNC_FAILED || (phase == SYNC_DONE && sync_failures() > 0))) {
         snprintf(text, sizeof(text), "%s", T("下载没成功", "Download failed"));
     } else if (phase == SYNC_DONE && !s_lib->count) {
@@ -209,10 +240,6 @@ static void refresh_status(void) {
 static void refresh(void) {
     const char *name = s_lib->count ? sound_name(&s_lib->sounds[s_index]) : "";
     lv_label_set_text(s_name_browse, name);
-    char detail[64];
-    snprintf(detail, sizeof(detail), s_english ? "Timer: %d min · Turn the dial to change" : "时长 %d 分钟 · 转动外圈调整",
-             amb_duration_minutes(s_step));
-    lv_label_set_text(s_detail, detail);
     refresh_status();
 }
 
@@ -440,16 +467,30 @@ static void on_side_key(void) {
 /** The sync's news: when it finishes, the sounds are read and the first one is previewed. */
 static void watch_sync(void) {
     const sync_phase_t phase = sync_phase();
+    // The list of sounds changes under the person's finger: whatever was selected stays selected.
+    char was_id[LIB_ID_MAX] = "";
+    const int was_count = s_lib->count;
+    if (was_count) snprintf(was_id, sizeof(was_id), "%s", s_lib->sounds[s_index].id);
+    bool changed = false;
     if (phase != s_phase_seen) {
         s_phase_seen = phase;
         if (phase == SYNC_DONE) {
             reload_library();
+            reselect(was_id);
             if (s_page == PAGE_BROWSE && !player_busy()) preview();
         }
         yk_notice_show(s_notice, YK_NOTICE_NONE, NULL, NULL, NULL, s_english);
-        refresh();
+        changed = true;
     }
-    if (phase == SYNC_DOWNLOADING) refresh_status();
+    // Each sound can be swiped to as soon as it is down, not only once all of them are: the sync's own list of the
+    // verified ones (the copy it writes to manifest.json, taken from memory so a half-written file is never read).
+    if (phase == SYNC_DOWNLOADING && sync_sounds_since(&s_sounds_seen, s_lib)) {
+        reselect(was_id);
+        if (!was_count && s_lib->count && s_page == PAGE_BROWSE && !player_busy()) preview();  // the first one
+        changed = true;
+    }
+    if (changed) refresh();
+    else if (phase == SYNC_DOWNLOADING) refresh_status();
 }
 
 /** LVGL timer, every 250 ms, with the board lock held. */
