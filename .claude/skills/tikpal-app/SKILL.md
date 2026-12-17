@@ -34,6 +34,7 @@ description: 用 Tikpal 开发包做 Tikpal Voice 应用（扩展固件）的规
 6. 不给这个仓库开 PR。
 7. 不擦整片 Flash，不写位置 1（主固件）和恢复器，只用 `./kit install --slot 2|3`。
 8. 不写死服务器地址和密钥；云能力只走开发包的接口。
+9. 交审的程序只用这一版开发包和它的官方编译设置编（`./kit build --release`），不改设置、不藏没声明的功能；每个发出去的版本，源码和开发包版本都留好（提交进 git，打个标签），抽查时要交。
 
 ## 硬规则
 
@@ -45,7 +46,7 @@ description: 用 Tikpal 开发包做 Tikpal Voice 应用（扩展固件）的规
 6. **NVS**：只写自己的命名空间 `yk_<简称>`（简称 = slug 去掉连字符，`night-light` 就是 `yk_nightlight`；≤ 15 个字符，超了截到 15）；绝不 `nvs_flash_erase()`。
 7. **名字**：项目名 `yaykit_<slug，连字符换下划线>`；记录的 kind、`yk cmd` 的命令名用去掉连字符的简称做前缀（`mytimer.session`），只用小写字母、数字和点。
 8. **界面**：只用 `yk_round.h` 的主题色和字号（同一目录的 `yk_theme.h` 是生成它的底层令牌，数值和设计规范不完全一样，应用里别直接用），不写死颜色，不用蓝色；文字在半径 200 的安全圆里；正文 22–24（三行放不下可以用 20），说明不小于 16，不为塞字缩字；说人话，不显示错误码。开发包 1.10 起，点一下要按下和抬起在同一个按钮上、手指没挪出 10 px、按着不到 1.5 秒（`yk_ui_button()` 已经是）；自己用 `LV_EVENT_CLICKED` 的照 app-guide 第 6 节核；慢慢拖既不算滑也不算点。
-9. **内存**：内部 RAM 从 ready 起的最低（`./kit info` 的 `heap.internalMinSinceReady`）不低于 40,000 字节，低于 60,000 字节在应用仓库的 README 里写原因；大东西放 PSRAM。
+9. **内存**：内部 RAM 从 ready 起的最低（`./kit info` 的 `heap.internalMinSinceReady`）不低于 40,000 字节，低于 60,000 字节在应用仓库的 README 里写原因；大东西放 PSRAM，但碰闪存的任务（读写 NVS、起 Wi-Fi、`yk_cloud_*` 取令牌）栈要在内部 RAM，不然一碰就 assert 重启（审核规则 F-12）。
 10. **云**：调之前 `yk_cloud_has()`；限额从 `/me.capabilities` 读；提示词和模型不写进固件；忽略不认识的字段。
 11. **安全**：代码、日志、提交包里不出现密钥、令牌、账号、设备编号（`kit logs`、`kit info` 已经把设备编号抹掉了）。
 12. **版本**：`app.json` 的 `version` 和 `CMakeLists.txt` 的 `PROJECT_VER` 一起改；`minYay`、`apiLevel` 照开发包（`./kit version`）。

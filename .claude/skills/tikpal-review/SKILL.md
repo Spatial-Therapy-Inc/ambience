@@ -5,7 +5,7 @@ description: 交审之前，照 Tikpal 的审核规则（devkit/docs/review-rule
 
 # 交审之前自审
 
-Tikpal 审核时会让 AI 照 `devkit/docs/review-rules.md` 读你的源码、小程序和商店素材，每个问题写出文件、行、规则和怎么改。这个 skill 让你用自己的 AI 先照同一份规则审一遍，问题先改掉；没改的写进 `ai-selfreview.json`，审核时会把它和我们的结果并排看。不花 Tikpal 的点数，也不是必须的。
+Tikpal 审核时不读你的源码（交审只交编好的程序，不交源码），AI 照 `devkit/docs/review-rules.md` 读提交包里能读的：`app.json`、商店素材、镜像里的文字、打包后的小程序和机器查的结果。你手上有源码，这个 skill 让你用自己的 AI 先照同一份规则把源码审一遍，问题先改掉；没改的写进 `ai-selfreview.json`，审核时会把它和我们的结果并排看。不花 Tikpal 的点数，也不是必须的。
 
 ## 先读
 
@@ -48,6 +48,7 @@ Tikpal 审核时会让 AI 照 `devkit/docs/review-rules.md` 读你的源码、�
 
 - 能改的先改，改完再审一遍，`ai-selfreview.json` 只留还没改的和你认为不算问题的（在 `why` 里写清楚为什么）。
 - `./kit submit` 会把它放进提交包的 `report/ai-selfreview.json`。它不用提交进 git。
+- 它的 `quote` 会抄你源码里的几行，跟着包交上来。不想交出这几行，就不放这份报告：自审不是必须的。
 - 自审只是参考：最后通过还是退回，由 Tikpal 的审核定。
 - 交审：`./kit submit --notes …`（先 `./kit login`），或者 MCP（`devkit/AGENTS.md` 第 4 步）。交了以后 `./kit status` 看进度。
 - 被退回、被挂起：拦下的问题以 `./kit status` 列的、MCP 的 `get_findings` 给的为准，照它一条一条改，不要拿自审的结果去猜审核会说什么；改完再自审一遍，再交。
