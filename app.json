@@ -16,7 +16,8 @@
   "permissions": {
     "device": [
       "speaker",
-      "tf_card"
+      "tf_card",
+      "network"
     ]
   },
   "launch": {
