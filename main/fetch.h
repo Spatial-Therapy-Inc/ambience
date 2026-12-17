@@ -13,8 +13,8 @@
 extern "C" {
 #endif
 
-// Where the library is published (Cloudflare R2 behind file.tikpal.io). The manifest sits next to the sounds.
-#define AMB_BASE_URL "https://file.tikpal.io/Ambient/"
+// The manifest and media share one fixed HTTPS host.
+#define AMB_BASE_URL "https://ambience.tikpal.cn/Ambient/"
 
 /** GET `url` into a new NUL-terminated buffer of at most `max` bytes (free() it). Requires HTTP 200 and Content-Length. */
 esp_err_t fetch_text(const char *url, size_t max, char **out);
