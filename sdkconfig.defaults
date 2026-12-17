@@ -7,7 +7,8 @@ CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+# Prefer PSRAM for cJSON nodes and strings as well as the transfer buffers.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=32
 CONFIG_PARTITION_TABLE_CUSTOM=y
 # Extension firmware run in a slot of the yaykit-v1 layout, with app rollback.
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../partitions/yaykit-v1.csv"
@@ -55,8 +56,13 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_FATFS_LFN_HEAP=y
 # yaykit_tf (the card): FatFs's buffers in PSRAM (without it the build stops).
 CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
-# Wi-Fi buffers live in internal RAM (the radio's DMA needs it): the sounds are small files over one connection, so fewer
-# than the defaults. The static receive buffers and the TX cache go from 16 and 32 to 10 and 16, the block-ack window from 16 to 6.
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
+# One incoming stream. Reserve more RX than TX DMA frames and keep the block-ack window within the RX pool.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=12
+CONFIG_ESP_WIFI_RX_BA_WIN=12
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=6
 CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM=16
-CONFIG_ESP_WIFI_RX_BA_WIN=6
+# 16 MSS plus two mailbox entries. Report holes so the sender can selectively retransmit lost data.
+CONFIG_LWIP_TCP_WND_DEFAULT=23040
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=18
+CONFIG_LWIP_TCP_SACK_OUT=y
+CONFIG_LWIP_TCP_SYNMAXRTX=4

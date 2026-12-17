@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "builtin.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -11,15 +12,15 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "ogg_opus.h"
+#include "store.h"
 #include "yaykit_speak.h"
 
 static const char *TAG = "ambience";
-#define PATH_MAX_LEN 128
 #define TASK_STACK 8192
 #define WAIT_MS 100  // how long one packet may wait for room in the speaker's buffer, then the track looks again
 
 typedef struct {
-    char path[PATH_MAX_LEN];
+    char id[LIB_ID_MAX];
     uint32_t gen;  // the generation it was asked in: a request older than the current one is dropped
 } request_t;
 
@@ -29,7 +30,7 @@ static QueueHandle_t s_queue;  // one slot: the newest request wins, a swipe nev
 // Everything below is guarded by s_lock.
 static uint32_t s_gen;            // bumped by every play and stop: a track of an older generation ends
 static bool s_running;            // the feeder is inside a track
-static char s_path[PATH_MAX_LEN]; // the track running or asked for
+static char s_id[LIB_ID_MAX];    // the track running or asked for
 static int64_t s_fade_start_us;   // 0: not fading
 static int64_t s_fade_end_us;
 
@@ -57,7 +58,15 @@ static int fade_level(int saved, bool *done) {
 
 /** Plays one file to the end of the generation. */
 static void play_track(const request_t *req, uint8_t *packet) {
-    FILE *f = fopen(req->path, "rb");
+    const builtin_file_t *audio = builtin_file(req->id, LIB_PART_AUDIO);
+    char path[160];
+    FILE *f = NULL;
+    if (audio) {
+        // The read-only stream uses the same Ogg reader, rewind and fade as a card track.
+        f = fmemopen((void *)audio->start, audio->end - audio->start, "rb");
+    } else if (store_sound_path(req->id, LIB_PART_AUDIO, false, path, sizeof(path))) {
+        f = fopen(path, "rb");
+    }
     if (!f) {
         ESP_LOGW(TAG, "no sound file to play");
         return;
@@ -128,13 +137,13 @@ void player_start(void) {
     }
 }
 
-void player_play(const char *path) {
+void player_play(const char *id) {
     request_t req;
     memset(&req, 0, sizeof(req));
-    snprintf(req.path, sizeof(req.path), "%s", path);
+    snprintf(req.id, sizeof(req.id), "%s", id);
     xSemaphoreTake(s_lock, portMAX_DELAY);
     req.gen = ++s_gen;
-    strcpy(s_path, req.path);
+    strcpy(s_id, req.id);
     s_fade_start_us = s_fade_end_us = 0;
     xSemaphoreGive(s_lock);
     xQueueOverwrite(s_queue, &req);
@@ -143,7 +152,7 @@ void player_play(const char *path) {
 void player_stop(void) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_gen++;
-    s_path[0] = '\0';
+    s_id[0] = '\0';
     s_fade_start_us = s_fade_end_us = 0;
     xSemaphoreGive(s_lock);
 }
@@ -164,9 +173,9 @@ bool player_busy(void) {
     return busy;
 }
 
-bool player_playing(const char *path) {
+bool player_playing(const char *id) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    const bool yes = s_running && !s_fade_end_us && !strcmp(s_path, path);
+    const bool yes = s_running && !s_fade_end_us && !strcmp(s_id, id);
     xSemaphoreGive(s_lock);
     return yes;
 }

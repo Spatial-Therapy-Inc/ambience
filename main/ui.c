@@ -7,6 +7,8 @@
 #include <time.h>
 
 #include "board.h"
+#include "builtin.h"
+#include "esp_jpeg_dec.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "library.h"
@@ -17,12 +19,8 @@
 #include "yaykit_app.h"
 #include "yaykit_ui.h"
 #include "yk_hint.h"
-#include "yk_notice.h"
 #include "yk_rim.h"
 #include "yk_round.h"
-#include "yk_yay.h"
-#include "yaykit_speak.h"
-#include "yaykit_wifi.h"
 
 #define DIM_AFTER_US (60LL * 1000 * 1000)  // no touch or key for a minute: the screen dims (it stays on while it plays)
 #define DIAL_SHOW_US (1200LL * 1000)       // the dial stays on the rim after the finger has left
@@ -41,13 +39,13 @@ static lv_obj_t *s_browse, *s_playing;
 static lv_obj_t *s_name_browse, *s_detail, *s_status;
 static lv_obj_t *s_img_browse, *s_img_playing;
 static yk_rim_t *s_rim;
-static yk_notice_line_t *s_notice;
+static lv_obj_t *s_download;
 static lv_obj_t *s_time_pill, *s_time_text;  // the time, for a moment on the playing page
 static int64_t s_pill_until_us;
 static bool s_alerted;                       // the rim has flashed for the last minute
 static bool s_fading;                        // the sound is fading over the last half minute
 
-static lib_t *s_lib;              // what can be played: the card's copy of the library (PSRAM)
+static lib_t *s_lib;              // playable extras on the card (PSRAM); built-ins come first in sound_at()
 static int s_saved_step = -1;     // the duration and the sound NVS holds (save_choice() writes only a change)
 static char s_saved_id[LIB_ID_MAX];
 static int s_index;               // the sound selected on the browse page
@@ -66,9 +64,8 @@ static bool s_dimmed;
 static int64_t s_activity_us;
 static int64_t s_dial_until_us;
 static sync_phase_t s_phase_seen = (sync_phase_t)-1;
-static char s_status_text[96], s_detail_text[96];  // what the two lines under the name say now
-static int s_sounds_seen;         // sync_sounds_since(): the sounds come down so far that the list has
-static volatile bool s_key_flag;
+static int s_sounds_seen;         // revision of the last snapshot of the card
+static volatile bool s_key_flag, s_download_flag, s_next_flag;
 static yk_rim_mode_t s_rim_mode = YK_RIM_OFF;
 static int s_rim_value = -1;
 
@@ -83,15 +80,9 @@ static int64_t now_us(void) { return esp_timer_get_time(); }
 
 static const char *sound_name(const lib_sound_t *s) { return s_english ? s->en : s->zh; }
 
-/** The file of one part of the sound at `index` ("<dir>/<id>.opus", the picture, the preview). */
-static bool sound_file(int index, lib_part_t part, char *out, size_t size) {
-    if (index < 0 || index >= s_lib->count) return false;
-    return store_sound_path(s_lib->sounds[index].id, part, false, out, size);
-}
+static const lib_sound_t *selected(void) { return sound_at(s_lib, s_index); }
 
-// The pictures: the card's files are LVGL's own RGB565 (a header, then the pixels), read into PSRAM as they are.
 #define PREVIEW_PX 200     // the browse page's picture, a square in the middle of the glass
-#define PIC_MAX_BYTES (466 * 466 * 2)
 #define PIC_TOP 40         // the browse picture's top edge
 
 typedef struct {
@@ -106,140 +97,141 @@ static void pic_free(pic_t *p) {
     memset(p, 0, sizeof(*p));
 }
 
-/** Reads one picture into `p`. False when the file is missing or is not an RGB565 picture of a sane size. */
-static bool pic_load(pic_t *p, const char *path) {
-    pic_free(p);
+/** The embedded pictures are baseline JPEGs. Decode only the one being shown, directly to RGB565 in PSRAM. */
+static bool pic_builtin(pic_t *p, const builtin_file_t *file, int side) {
+    jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+    cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+    jpeg_dec_handle_t dec;
+    if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK) return false;
+    jpeg_dec_io_t io = {.inbuf = (uint8_t *)file->start, .inbuf_len = file->end - file->start};
+    jpeg_dec_header_info_t info;
+    if (jpeg_dec_parse_header(dec, &io, &info) == JPEG_ERR_OK && info.width == side && info.height == side) {
+        io.outbuf = p->pixels = heap_caps_aligned_alloc(16, side * side * 2, MALLOC_CAP_SPIRAM);
+    }
+    const bool ok = io.outbuf && jpeg_dec_process(dec, &io) == JPEG_ERR_OK;
+    jpeg_dec_close(dec);
+    return ok;
+}
+
+/** R2 and the card keep their existing LVGL RGB565 format. */
+static bool pic_card(pic_t *p, const char *id, lib_part_t part, int side) {
+    char path[160];
+    if (!store_sound_path(id, part, false, path, sizeof(path))) return false;
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     uint8_t hd[12];
-    bool ok = fread(hd, 1, sizeof(hd), f) == sizeof(hd);
-    const uint32_t w = hd[4] | (hd[5] << 8), h = hd[6] | (hd[7] << 8), stride = hd[8] | (hd[9] << 8);
-    const size_t bytes = (size_t)w * h * 2;
-    ok = ok && hd[0] == LV_IMAGE_HEADER_MAGIC && hd[1] == LV_COLOR_FORMAT_RGB565 && hd[2] == 0 && hd[3] == 0 &&
-         w > 0 && h > 0 && stride == w * 2 && bytes <= PIC_MAX_BYTES;
+    const size_t bytes = side * side * 2;
+    bool ok = fread(hd, 1, sizeof(hd), f) == sizeof(hd) && hd[0] == LV_IMAGE_HEADER_MAGIC &&
+              hd[1] == LV_COLOR_FORMAT_RGB565 && hd[2] == 0 && hd[3] == 0 &&
+              (hd[4] | hd[5] << 8) == side && (hd[6] | hd[7] << 8) == side && (hd[8] | hd[9] << 8) == side * 2;
     if (ok) {
         p->pixels = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
         ok = p->pixels && fread(p->pixels, 1, bytes, f) == bytes;
     }
     fclose(f);
+    return ok;
+}
+
+static void show_picture(lv_obj_t *image, pic_t *p, lib_part_t part) {
+    lv_image_set_src(image, NULL);
+    pic_free(p);
+    const char *id = selected()->id;
+    const int side = part == LIB_PART_PREVIEW ? PREVIEW_PX : YK_R_EDGE * 2;
+    const builtin_file_t *file = builtin_file(id, part);
+    const bool ok = file ? pic_builtin(p, file, side) : pic_card(p, id, part, side);
+    lv_obj_set_hidden(image, !ok);
     if (!ok) {
         pic_free(p);
-        return false;
+        return;
     }
     p->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
     p->dsc.header.cf = LV_COLOR_FORMAT_RGB565;
     p->dsc.header.flags = 0;
-    p->dsc.header.w = w;
-    p->dsc.header.h = h;
-    p->dsc.header.stride = stride;
-    p->dsc.data_size = bytes;
+    p->dsc.header.w = p->dsc.header.h = side;
+    p->dsc.header.stride = side * 2;
+    p->dsc.data_size = side * side * 2;
     p->dsc.data = p->pixels;
-    return true;
+    lv_image_set_src(image, &p->dsc);
 }
 
-/** The browse page's picture: the selected sound's preview (none when the card has no preview for it). */
-static void show_browse_picture(void) {
-    lv_image_set_src(s_img_browse, NULL);
-    char path[160];
-    const bool ok = s_lib->count && sound_file(s_index, LIB_PART_PREVIEW, path, sizeof(path)) &&
-                    pic_load(&s_preview, path);
-    if (ok) lv_image_set_src(s_img_browse, &s_preview.dsc);
-    lv_obj_set_hidden(s_img_browse, !ok);
-}
-
-/** The playing page's picture: the selected sound's full picture, under the countdown. */
-static void show_playing_picture(void) {
-    lv_image_set_src(s_img_playing, NULL);
-    pic_free(&s_full);
-    char path[160];
-    const bool ok = sound_file(s_index, LIB_PART_IMAGE, path, sizeof(path)) && pic_load(&s_full, path);
-    if (ok) lv_image_set_src(s_img_playing, &s_full.dsc);
-    lv_obj_set_hidden(s_img_playing, !ok);
-}
-
-static void reload_library(void) {
-    store_load_library(s_lib);
-    // Only the sounds whose audio is on the card can play: without a network a partial card leaves the rest out.
-    int kept = 0;
-    for (int i = 0; i < s_lib->count; i++) {
-        char path[160];
-        FILE *f = sound_file(i, LIB_PART_AUDIO, path, sizeof(path)) ? fopen(path, "rb") : NULL;
-        if (!f) continue;
-        fclose(f);
-        s_lib->sounds[kept++] = s_lib->sounds[i];
-    }
-    s_lib->count = kept;
-    s_index = 0;
-    char id[LIB_ID_MAX];
-    if (store_last_sound(id, sizeof(id))) {
-        snprintf(s_saved_id, sizeof(s_saved_id), "%s", id);  // what NVS holds: not written again unless it changes
-        for (int i = 0; i < s_lib->count; i++) {
-            if (!strcmp(s_lib->sounds[i].id, id)) s_index = i;
+/** Preserve the current choice across a refresh, falling back to the first built-in if it disappeared. */
+static bool reselect(const char *id) {
+    for (int i = 0; i < ui_sound_count(); i++) {
+        if (!strcmp(sound_at(s_lib, i)->id, id)) {
+            s_index = i;
+            return true;
         }
     }
+    s_index = 0;
+    return false;
 }
 
-/** After the list of sounds changed: back on the sound with this id when it is still there ("" or gone: what
- *  reload_library() chose, or the first). */
-static void reselect(const char *id) {
-    for (int i = 0; id[0] && i < s_lib->count; i++) {
-        if (!strcmp(s_lib->sounds[i].id, id)) s_index = i;
-    }
-    if (s_index >= s_lib->count) s_index = 0;
-}
-
-/** The selected sound on the browse page: its preview picture, and its sound played as the preview. */
 static void preview(void) {
-    show_browse_picture();
-    char path[160];
-    if (sound_file(s_index, LIB_PART_AUDIO, path, sizeof(path))) player_play(path);
+    show_picture(s_img_browse, &s_preview, LIB_PART_PREVIEW);
+    player_play(selected()->id);
 }
 
-/** The line under the name: how long it will play; while the library downloads (and the dial is not being turned),
- *  how far the download has got, counted in sounds of the whole library, so a download that goes on from last time
- *  starts where it stopped. */
-static void refresh_detail(void) {
-    char text[sizeof(s_detail_text)];
-    const bool dialing = s_press.dialing || now_us() < s_dial_until_us;
-    if (sync_phase() == SYNC_DOWNLOADING && !dialing) {
-        int done = 0, total = 0;
-        sync_progress(&done, &total);
-        snprintf(text, sizeof(text), s_english ? "Downloaded %d of %d sounds · slow" : "声音已下 %d/%d，全部下完要很久",
-                 done / LIB_PARTS, total / LIB_PARTS);
-    } else {
-        snprintf(text, sizeof(text), s_english ? "Timer: %d min · Turn the dial to change" : "时长 %d 分钟 · 转动外圈调整",
-                 amb_duration_minutes(s_step));
-    }
-    if (strcmp(text, s_detail_text)) {
-        strcpy(s_detail_text, text);
-        lv_label_set_text(s_detail, text);
-    }
-}
-
-/** The status line under the browse page: what the sync is doing, or what is missing. While it downloads: the 25
- *  sounds take long, so it is best left on at night, and a download cut short goes on next time, not from the start. */
 static void refresh_status(void) {
-    refresh_detail();
     const sync_phase_t phase = sync_phase();
-    char text[sizeof(s_status_text)] = "";
-    if (phase == SYNC_NO_STORAGE) {
-        snprintf(text, sizeof(text), "%s", T("读不到 TF 卡", "Can't read the SD card"));
-    } else if (phase == SYNC_DOWNLOADING) {
-        snprintf(text, sizeof(text), "%s", T("晚上不用时开着下 · 断了接着下", "Best overnight · it resumes"));
-    } else if (!s_lib->count && (phase == SYNC_FAILED || (phase == SYNC_DONE && sync_failures() > 0))) {
-        snprintf(text, sizeof(text), "%s", T("下载没成功", "Download failed"));
-    } else if (phase == SYNC_DONE && !s_lib->count) {
-        snprintf(text, sizeof(text), "%s", T("还没有声音", "No sounds yet"));
+    s_phase_seen = phase;
+    const char *hint = "";
+    const char *action = T("下载更多", "Download more");
+    char progress[48];
+    switch (phase) {
+        case SYNC_PARTIAL:
+            action = T("继续下载", "Resume");
+            break;
+        case SYNC_WAITING_NET:
+            action = T("正在连接", "Connecting");
+            break;
+        case SYNC_CHECKING: {
+            int checked, total;
+            sync_check_progress(&checked, &total);
+            action = T("正在检查", "Checking");
+            if (total) {
+                snprintf(progress, sizeof(progress), "%s %d/%d", action, checked, total);
+                action = progress;
+            }
+            break;
+        }
+        case SYNC_DOWNLOADING: {
+            int done, total;
+            sync_progress(&done, &total);
+            snprintf(progress, sizeof(progress), s_english ? "Saved %d/%d" : "已下载 %d/%d", done, total);
+            action = progress;
+            hint = T("下载较久，建议睡前开启", "Best left on overnight");
+            break;
+        }
+        case SYNC_DONE:
+            action = T("检查更新", "Check updates");
+            hint = T("声音已备齐", "All sounds saved");
+            break;
+        case SYNC_NO_STORAGE:
+            hint = T("请插入可用的 TF 卡", "Insert an SD card");
+            action = T("重试", "Retry");
+            break;
+        case SYNC_NO_NETWORK:
+            hint = T("请检查 Wi-Fi 连接", "Check Wi-Fi");
+            action = T("重试", "Retry");
+            break;
+        case SYNC_FAILED:
+            hint = T("下载未完成", "Download incomplete");
+            action = T("重试", "Retry");
+            break;
+        case SYNC_IDLE:
+            break;
     }
-    if (strcmp(text, s_status_text)) {
-        strcpy(s_status_text, text);
-        lv_label_set_text(s_status, text);
-    }
+    lv_obj_t *label = lv_obj_get_child(s_download, 0);
+    if (strcmp(lv_label_get_text(label), action)) lv_label_set_text(label, action);
+    if (strcmp(lv_label_get_text(s_status), hint)) lv_label_set_text(s_status, hint);
 }
 
 static void refresh(void) {
-    const char *name = s_lib->count ? sound_name(&s_lib->sounds[s_index]) : "";
-    lv_label_set_text(s_name_browse, name);
+    lv_label_set_text(s_name_browse, sound_name(selected()));
+    char text[80];
+    snprintf(text, sizeof(text), s_english ? "%d min · Turn rim to adjust" : "%d 分钟 · 转动外圈调整",
+             amb_duration_minutes(s_step));
+    lv_label_set_text(s_detail, text);
     refresh_status();
 }
 
@@ -263,6 +255,14 @@ static void note_activity(void) {
     }
 }
 
+static void on_download(lv_event_t *e) {
+    (void)e;
+    if (s_sleeping || s_leaving || s_page != PAGE_BROWSE || sync_busy()) return;
+    note_activity();
+    sync_start();
+    refresh_status();
+}
+
 static void show_end_time(void);
 
 /** The sound and the duration the person chose, kept in NVS for the next open. Written when a sound starts playing
@@ -272,23 +272,20 @@ static void save_choice(void) {
         store_save_duration(s_step);
         s_saved_step = s_step;
     }
-    if (s_lib && s_lib->count && strcmp(s_lib->sounds[s_index].id, s_saved_id)) {
-        store_save_last_sound(s_lib->sounds[s_index].id);
-        snprintf(s_saved_id, sizeof(s_saved_id), "%s", s_lib->sounds[s_index].id);
+    if (s_lib && strcmp(selected()->id, s_saved_id)) {
+        store_save_last_sound(selected()->id);
+        snprintf(s_saved_id, sizeof(s_saved_id), "%s", selected()->id);
     }
 }
 
 static void enter_playing(void) {
-    if (!s_lib->count) return;
-    char path[160];
-    if (!sound_file(s_index, LIB_PART_AUDIO, path, sizeof(path))) return;
-    show_playing_picture();
+    show_picture(s_img_playing, &s_full, LIB_PART_IMAGE);
     s_total_min = amb_duration_minutes(s_step);
     s_start_us = now_us();
     s_leaving = false;
     s_alerted = s_fading = false;
     s_page = PAGE_PLAYING;
-    if (!player_playing(path)) player_play(path);
+    if (!player_playing(selected()->id)) player_play(selected()->id);
     save_choice();
     show_page();
     show_end_time();
@@ -336,8 +333,8 @@ static void back_to_browse(void) {
 }
 
 static void change_sound(int step) {
-    if (s_page != PAGE_BROWSE || !s_lib->count) return;
-    s_index = amb_next_index(s_index, s_lib->count, step);
+    if (s_page != PAGE_BROWSE) return;
+    s_index = amb_next_index(s_index, ui_sound_count(), step);
     preview();
     refresh();
 }
@@ -404,6 +401,7 @@ static void on_touch(lv_event_t *e) {
         if (!s_press.active) return;
         s_press.active = false;
         if (s_press.dialing) {
+            s_press.dialing = false;
             s_dial_until_us = now_us() + DIAL_SHOW_US;
             refresh();
             return;
@@ -419,7 +417,7 @@ static void apply_rim(void) {
     int value = 0;
     if (s_leaving) {
         mode = YK_RIM_DONE;
-    } else if (s_press.dialing || now < s_dial_until_us) {
+    } else if (s_page == PAGE_BROWSE && (s_press.dialing || now < s_dial_until_us)) {
         mode = YK_RIM_DIAL;
         value = s_step + 1;
     } else if (s_page == PAGE_PLAYING && s_start_us) {
@@ -432,7 +430,7 @@ static void apply_rim(void) {
         sync_progress(&done, &total);
         mode = YK_RIM_PROGRESS;
         value = total > 0 ? done * 1000 / total : 0;
-    } else if (s_page == PAGE_BROWSE && s_lib->count) {
+    } else if (s_page == PAGE_BROWSE) {
         // On the browse page the rim always shows the duration, so it is clear where to set it.
         mode = YK_RIM_DIAL;
         value = s_step + 1;
@@ -464,33 +462,27 @@ static void on_side_key(void) {
     board_display_sleep();
 }
 
-/** The sync's news: when it finishes, the sounds are read and the first one is previewed. */
+/** Take each verified sound as it arrives. A new list must not restart the preview or the timer. */
 static void watch_sync(void) {
-    const sync_phase_t phase = sync_phase();
-    // The list of sounds changes under the person's finger: whatever was selected stays selected.
-    char was_id[LIB_ID_MAX] = "";
-    const int was_count = s_lib->count;
-    if (was_count) snprintf(was_id, sizeof(was_id), "%s", s_lib->sounds[s_index].id);
-    bool changed = false;
-    if (phase != s_phase_seen) {
-        s_phase_seen = phase;
-        if (phase == SYNC_DONE) {
-            reload_library();
-            reselect(was_id);
-            if (s_page == PAGE_BROWSE && !player_busy()) preview();
+    char id[LIB_ID_MAX];
+    strcpy(id, selected()->id);
+    const bool was_downloading = s_phase_seen == SYNC_DOWNLOADING;
+    if (sync_sounds_since(&s_sounds_seen, s_lib, id)) {
+        if (!reselect(id)) {
+            if (s_page == PAGE_BROWSE) preview();
+            else back_to_browse();
         }
-        yk_notice_show(s_notice, YK_NOTICE_NONE, NULL, NULL, NULL, s_english);
-        changed = true;
+        refresh();
     }
-    // Each sound can be swiped to as soon as it is down, not only once all of them are: the sync's own list of the
-    // verified ones (the copy it writes to manifest.json, taken from memory so a half-written file is never read).
-    if (phase == SYNC_DOWNLOADING && sync_sounds_since(&s_sounds_seen, s_lib)) {
-        reselect(was_id);
-        if (!was_count && s_lib->count && s_page == PAGE_BROWSE && !player_busy()) preview();  // the first one
-        changed = true;
+    const sync_phase_t phase = sync_phase();
+    // A repaired image can have the same ID and size. Refresh pixels without restarting playback.
+    if (was_downloading && (phase == SYNC_DONE || phase == SYNC_FAILED) && !builtin_file(selected()->id, LIB_PART_AUDIO)) {
+        if (s_page == PAGE_BROWSE) show_picture(s_img_browse, &s_preview, LIB_PART_PREVIEW);
+        else show_picture(s_img_playing, &s_full, LIB_PART_IMAGE);
     }
-    if (changed) refresh();
-    else if (phase == SYNC_DOWNLOADING) refresh_status();
+    if (phase != s_phase_seen || phase == SYNC_CHECKING || phase == SYNC_DOWNLOADING) {
+        refresh_status();
+    }
 }
 
 /** LVGL timer, every 250 ms, with the board lock held. */
@@ -506,6 +498,17 @@ static void tick(lv_timer_t *timer) {
     if (s_key_flag) {
         s_key_flag = false;
         on_side_key();
+    }
+    if (s_download_flag) {
+        s_download_flag = false;
+        on_download(NULL);
+    }
+    if (s_next_flag) {
+        s_next_flag = false;
+        if (!s_sleeping && !s_leaving && s_page == PAGE_BROWSE) {
+            note_activity();
+            change_sound(1);
+        }
     }
     watch_sync();
 
@@ -568,17 +571,17 @@ void ui_build(lv_obj_t *screen, bool english) {
         lv_obj_set_scrollable(groups[i], false);
     }
 
-    // Browse: the sound's picture, the name, the duration, and a line for the sync (or its absence).
+    // Browse: the picture, sound name, timer and a separate download button.
     s_img_browse = lv_image_create(s_browse);
     lv_obj_set_pos(s_img_browse, YK_CX - PREVIEW_PX / 2, PIC_TOP);
     lv_obj_set_hidden(s_img_browse, true);
     // The preview's corners are black (outside its circle): clip it to the circle, so only the picture shows.
     lv_obj_set_style_radius(s_img_browse, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_clip_corner(s_img_browse, true, 0);
-    s_name_browse = yk_ui_label(s_browse, "", 0, 300, 466, YK_SIZE_HEADING, YK_INK);
-    s_detail = yk_ui_label(s_browse, "", 0, 336, 466, YK_SIZE_STATUS, YK_INK2);
-    s_status = yk_ui_label(s_browse, "", 0, 366, 466, YK_SIZE_STATUS, YK_INK3);
-    s_notice = yk_notice_create(s_browse, 372);
+    s_name_browse = yk_ui_label(s_browse, "", 43, 244, 380, YK_SIZE_HEADING, YK_INK);
+    s_detail = yk_ui_label(s_browse, "", 63, 277, 340, YK_SIZE_STATUS, YK_INK2);
+    s_status = yk_ui_label(s_browse, "", 63, 303, 340, YK_SIZE_STATUS, YK_SAGE_TEXT);
+    s_download = yk_ui_button(s_browse, "", YK_CX - 100, 332, 200, YK_TOUCH_MIN_H, on_download, NULL, YK_PANEL);
 
     // Playing: only the sound's picture over the whole glass, no words (the rim shows how much time is left).
     s_img_playing = lv_image_create(s_playing);
@@ -598,13 +601,15 @@ void ui_build(lv_obj_t *screen, bool english) {
     lv_obj_set_hidden(s_time_pill, true);
     s_time_text = yk_ui_label(s_time_pill, "", 0, (40 - 27) / 2, 220, YK_SIZE_STATUS, YK_INK);
 
-    // The rim, last: it is drawn over the pages (the playing picture covers the whole glass).
+    // The kit puts the rim behind its siblings. Keep the countdown above the full-screen picture.
     s_rim = yk_rim_create(screen);
+    lv_obj_move_to_index(yk_rim_obj(s_rim), -1);
 
     s_lib = heap_caps_calloc(1, sizeof(*s_lib), MALLOC_CAP_SPIRAM);
     ESP_ERROR_CHECK(s_lib ? ESP_OK : ESP_ERR_NO_MEM);
     s_step = s_saved_step = store_duration();
-    reload_library();
+    sync_sounds_since(&s_sounds_seen, s_lib, NULL);
+    if (store_last_sound(s_saved_id, sizeof(s_saved_id))) reselect(s_saved_id);
     s_page = PAGE_BROWSE;
     s_activity_us = now_us();
     show_page();
@@ -615,6 +620,8 @@ void ui_build(lv_obj_t *screen, bool english) {
 }
 
 void ui_side_key_tap(void) { s_key_flag = true; }
+void ui_download(void) { s_download_flag = true; }
+void ui_next(void) { s_next_flag = true; }
 
 void ui_leave(void) {
     player_stop();
@@ -625,4 +632,4 @@ void ui_leave(void) {
 
 int ui_played_minutes(void) { return (int)((s_last_played_us + 30LL * 1000 * 1000) / (60LL * 1000 * 1000)); }
 
-int ui_sound_count(void) { return s_lib->count; }
+int ui_sound_count(void) { return builtin_count() + (s_lib ? s_lib->count : 0); }

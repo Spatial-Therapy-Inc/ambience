@@ -2,13 +2,13 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "http_range.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/net_sockets.h"
@@ -20,11 +20,11 @@ static const char *TAG = "ambience";
 // The device reaches the server directly: TCP to host:443, then TLS. The request is made here with mbedtls (one GET,
 // streamed in pieces), not esp_http_client.
 #define SERVER_PORT "443"
-#define READ_TIMEOUT_MS 30000  // no byte for this long: the download is given up
+#define READ_TIMEOUT_MS 12000  // reconnect if no bytes arrive
 #define HEAD_MAX 1024          // the status line and headers of an answer
 #define CHUNK 8192             // a sound is streamed in pieces this size, never held in RAM
-#define OPEN_TRIES 3
-#define OPEN_WAIT_MS 3000
+#define MAX_REQUESTS 16  // allow progress on lossy connections, but bound the time spent on one file
+#define MAX_STALLS 3
 
 /** One connection: the socket, and the TLS session on it. Made on the heap (it is about 2 KB). */
 typedef struct {
@@ -34,8 +34,6 @@ typedef struct {
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;
 } conn_t;
-
-typedef int (*read_fn)(conn_t *c, unsigned char *buf, size_t len);
 
 static void conn_init(conn_t *c) {
     mbedtls_net_init(&c->net);
@@ -54,7 +52,11 @@ static void conn_free(conn_t *c) {
 }
 
 static int tls_read(conn_t *c, unsigned char *buf, size_t len) {
-    return mbedtls_ssl_read(&c->ssl, buf, len);
+    int n;
+    do {
+        n = mbedtls_ssl_read(&c->ssl, buf, len);
+    } while (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE);
+    return n;
 }
 
 /** Splits "https://host/path" into its host and path. */
@@ -74,28 +76,15 @@ static bool split_url(const char *url, char *host, size_t hostlen, char *path, s
 
 /** Reads one byte at a time up to the blank line that ends the headers. The text is NUL-terminated; -1 when it does not
  *  end in time or is too long. */
-static int read_head(conn_t *c, read_fn rd, char *head, size_t max) {
+static int read_head(conn_t *c, char *head, size_t max) {
     size_t n = 0;
     while (n < max - 1) {
-        if (rd(c, (unsigned char *)head + n, 1) != 1) return -1;
+        if (tls_read(c, (unsigned char *)head + n, 1) != 1) return -1;
         n++;
         head[n] = '\0';
         if (n >= 4 && !memcmp(head + n - 4, "\r\n\r\n", 4)) return (int)n;
     }
     return -1;
-}
-
-/** The value of a header (after its name), or NULL. Names are not case sensitive. */
-static const char *find_header(const char *head, const char *name) {
-    const size_t len = strlen(name);
-    const char *p = strstr(head, "\r\n");
-    while (p) {
-        p += 2;
-        if (p[0] == '\r') break;  // the blank line: the headers are over
-        if (strncasecmp(p, name, len) == 0) return p + len;
-        p = strstr(p, "\r\n");
-    }
-    return NULL;
 }
 
 static esp_err_t send_all(conn_t *c, const char *data, size_t len) {
@@ -144,65 +133,45 @@ static esp_err_t tls_open(conn_t *c, const char *host) {
 }
 
 /** One try: the connection, TLS, the GET, and the answer's status and length. */
-static esp_err_t try_open(conn_t *c, const char *host, const char *path, long *length) {
+static esp_err_t open_get(conn_t *c, const char *url, uint32_t offset, uint32_t size, long *length) {
+    char host[64], path[200];
+    if (!split_url(url, host, sizeof(host), path, sizeof(path))) return ESP_ERR_INVALID_ARG;
     if (tcp_open(c, host) != ESP_OK) return ESP_FAIL;
     if (tls_open(c, host) != ESP_OK) return ESP_FAIL;
+    char range[40] = "";
+    if (offset) snprintf(range, sizeof(range), "Range: bytes=%u-\r\n", (unsigned)offset);
     char req[400];
     const int n = snprintf(req, sizeof(req),
                            "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: ambience\r\nAccept-Encoding: identity\r\n"
-                           "Connection: close\r\n\r\n",
-                           path, host);
+                           "%sConnection: close\r\n\r\n",
+                           path, host, range);
     if (n <= 0 || n >= (int)sizeof(req) || send_all(c, req, (size_t)n) != ESP_OK) return ESP_FAIL;
     char head[HEAD_MAX];
-    if (read_head(c, tls_read, head, sizeof(head)) < 0) return ESP_FAIL;
-    if (strlen(head) < 12 || strncmp(head, "HTTP/1.", 7) != 0 || strncmp(head + 9, "200", 3) != 0) {
-        ESP_LOGW(TAG, "server answered %.12s", head);
-        return ESP_FAIL;
+    if (read_head(c, head, sizeof(head)) < 0) return ESP_FAIL;
+    *length = http_body_length(head, offset, size);
+    if (*length < 0) {
+        ESP_LOGW(TAG, "unexpected %.12s at %u/%u", head, (unsigned)offset, (unsigned)size);
+        if (strlen(head) >= 12 && (head[9] == '5' || !strncmp(head + 9, "429", 3))) return ESP_FAIL;
+        return ESP_ERR_INVALID_RESPONSE;
     }
-    const char *cl = find_header(head, "Content-Length:");
-    if (!cl) {
-        ESP_LOGW(TAG, "answer has no Content-Length");
-        return ESP_FAIL;
-    }
-    *length = atol(cl);
     return ESP_OK;
-}
-
-/** Opens the GET; a try that fails is made again a few times (the Wi-Fi is often slow to answer just after it joins).
- *  On failure the connection is already closed. */
-static esp_err_t open_get(conn_t *c, const char *url, long *length) {
-    char host[64], path[200];
-    if (!split_url(url, host, sizeof(host), path, sizeof(path))) return ESP_ERR_INVALID_ARG;
-    esp_err_t err = ESP_FAIL;
-    for (int attempt = 1; attempt <= OPEN_TRIES; attempt++) {
-        conn_init(c);
-        err = try_open(c, host, path, length);
-        if (err == ESP_OK) return ESP_OK;
-        conn_free(c);
-        ESP_LOGW(TAG, "cannot open %s (try %d of %d)", url, attempt, OPEN_TRIES);
-        if (attempt < OPEN_TRIES) vTaskDelay(pdMS_TO_TICKS(OPEN_WAIT_MS));
-    }
-    return err;
 }
 
 esp_err_t fetch_text(const char *url, size_t max, char **out) {
     *out = NULL;
-    conn_t *c = calloc(1, sizeof(conn_t));
+    conn_t *c = heap_caps_calloc(1, sizeof(conn_t), MALLOC_CAP_SPIRAM);
     if (!c) return ESP_ERR_NO_MEM;
     long length = 0;
-    esp_err_t err = open_get(c, url, &length);
-    if (err != ESP_OK) {
-        free(c);
-        return err;
-    }
-    if (length < 0 || (size_t)length >= max) {  // a manifest is a few KB; more than the limit is not one
+    conn_init(c);
+    esp_err_t err = open_get(c, url, 0, 0, &length);
+    if (err == ESP_OK && (size_t)length >= max) {  // a manifest is a few KB; more than the limit is not one
         err = ESP_ERR_INVALID_SIZE;
     }
     char *buf = err == ESP_OK ? heap_caps_malloc((size_t)length + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
     if (err == ESP_OK && !buf) err = ESP_ERR_NO_MEM;
     size_t len = 0;
     while (err == ESP_OK && len < (size_t)length) {
-        const int n = mbedtls_ssl_read(&c->ssl, (unsigned char *)buf + len, (size_t)length - len);
+        const int n = tls_read(c, (unsigned char *)buf + len, (size_t)length - len);
         if (n <= 0) {
             err = ESP_FAIL;
             break;
@@ -221,45 +190,56 @@ esp_err_t fetch_text(const char *url, size_t max, char **out) {
 }
 
 esp_err_t fetch_file(const char *url, FILE *out, uint32_t size, const char *sha256_hex, bool (*stop)(void)) {
-    conn_t *c = calloc(1, sizeof(conn_t));
+    conn_t *c = heap_caps_calloc(1, sizeof(conn_t), MALLOC_CAP_SPIRAM);
     if (!c) return ESP_ERR_NO_MEM;
-    long length = 0;
-    esp_err_t err = open_get(c, url, &length);
-    if (err != ESP_OK) {
+    uint8_t *buf = heap_caps_malloc(CHUNK, MALLOC_CAP_SPIRAM);
+    if (!buf) {
         free(c);
-        return err;
+        return ESP_ERR_NO_MEM;
     }
-    if (length != (long)size) err = ESP_ERR_INVALID_SIZE;
-    uint8_t *buf = err == ESP_OK ? malloc(CHUNK) : NULL;
-    if (err == ESP_OK && !buf) err = ESP_ERR_NO_MEM;
+    // On a stalled read keep the file cursor and the rolling digest together. Only append a confirmed 206.
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);  // 0: SHA-256, not SHA-224
+    mbedtls_sha256_starts(&ctx, 0);
     uint32_t total = 0;
-    while (err == ESP_OK && total < size) {
-        const size_t want = size - total < CHUNK ? size - total : CHUNK;
-        const int n = mbedtls_ssl_read(&c->ssl, buf, want);
-        if (n == MBEDTLS_ERR_SSL_TIMEOUT) {
-            ESP_LOGW(TAG, "download stalled: no data for %d s", READ_TIMEOUT_MS / 1000);
-            err = ESP_FAIL;
-            break;
-        }
-        if (n <= 0) {
-            err = ESP_FAIL;
-            break;
-        }
-        if (stop && stop()) {  // leaving: the restart is coming, so the file is closed now rather than cut
+    esp_err_t err = ESP_FAIL;
+    int stalls = 0;
+    for (int request = 0; request < MAX_REQUESTS && stalls < MAX_STALLS; request++) {
+        if (stop && stop()) {
             err = ESP_ERR_INVALID_STATE;
             break;
         }
-        if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
-            err = ESP_FAIL;
-            break;
+        const uint32_t offset = total;
+        long length;
+        conn_init(c);
+        err = open_get(c, url, offset, size, &length);
+        while (err == ESP_OK && total < size) {
+            const size_t want = size - total < CHUNK ? size - total : CHUNK;
+            const int n = tls_read(c, buf, want);
+            if (n <= 0) {
+                ESP_LOGW(TAG, "read -0x%04x at %u/%u", -n, (unsigned)total, (unsigned)size);
+                err = ESP_FAIL;
+                break;
+            }
+            if (stop && stop()) {
+                err = ESP_ERR_INVALID_STATE;
+                break;
+            }
+            if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
+                err = ESP_ERR_INVALID_SIZE;
+                break;
+            }
+            mbedtls_sha256_update(&ctx, buf, (size_t)n);
+            total += (uint32_t)n;
         }
-        mbedtls_sha256_update(&ctx, buf, (size_t)n);
-        total += (uint32_t)n;
+        conn_free(c);
+        if (err != ESP_FAIL) break;  // success, cancellation, invalid response or a local write failure
+        stalls = total == offset ? stalls + 1 : 0;
+        if (stalls < MAX_STALLS && request + 1 < MAX_REQUESTS) {
+            ESP_LOGW(TAG, "retry %s at byte %u", url, (unsigned)total);
+            vTaskDelay(pdMS_TO_TICKS(500 << stalls));
+        }
     }
-    conn_free(c);
     free(c);
     free(buf);
     if (err == ESP_OK) {

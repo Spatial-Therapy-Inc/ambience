@@ -24,6 +24,7 @@
 #include "yaykit_speak.h"
 #include "yaykit_link.h"
 #include "yaykit_ui.h"
+#include "yaykit_wifi.h"
 
 #define APP_SLUG "ambience"
 static const char *TAG = "ambience";
@@ -71,11 +72,32 @@ static esp_err_t on_command(const char *name, const cJSON *args, cJSON *reply, c
     esp_err_t err = yk_app_command(name, args, reply, code);  // app.exit, app.recovery, app.status
     if (err != ESP_ERR_NOT_SUPPORTED) return err;
     if (!strcmp(name, "ambience.status")) {
+        int done, total;
+        sync_progress(&done, &total);
         cJSON_AddNumberToObject(reply, "sounds", ui_sound_count());
+        cJSON_AddBoolToObject(reply, "playing", player_busy());
+        cJSON_AddBoolToObject(reply, "syncing", sync_busy());
+        cJSON_AddNumberToObject(reply, "saved", done);
+        cJSON_AddNumberToObject(reply, "total", total);
         return ESP_OK;
     }
     *code = "UNKNOWN_COMMAND";
     return ESP_ERR_NOT_SUPPORTED;
+}
+
+static void describe_wifi(cJSON *wifi) {
+    cJSON_AddStringToObject(wifi, "state", yk_wifi_state_name());
+    int rssi;
+    if (yk_wifi_status(NULL, 0, &rssi) == YK_WIFI_CONNECTED && rssi) cJSON_AddNumberToObject(wifi, "rssi", rssi);
+}
+
+/** USB shortcuts to the same controls as the browse page. */
+static int ambience_cmd(int argc, char **argv) {
+    if (argc != 2) return 1;
+    if (!strcmp(argv[1], "download")) ui_download();
+    else if (!strcmp(argv[1], "next")) ui_next();
+    else return 1;
+    return 0;
 }
 
 static int heap_cmd(int argc, char **argv) {
@@ -131,6 +153,8 @@ static void start_console(void) {
     ESP_ERROR_CHECK(esp_console_cmd_register(&heap));
     const esp_console_cmd_t card = {.command = "card", .help = "files on the TF card", .func = card_cmd};
     ESP_ERROR_CHECK(esp_console_cmd_register(&card));
+    const esp_console_cmd_t controls = {.command = "ambience", .help = "download | next", .func = ambience_cmd};
+    ESP_ERROR_CHECK(esp_console_cmd_register(&controls));
     push_register();
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
 }
@@ -154,12 +178,11 @@ void app_main(void) {
     if (yk_speak_init_cfg(&(yk_speak_config_t){0}) != ESP_OK) ESP_LOGW(TAG, "no speaker: the sounds stay silent");
     // 4. Yaykit Link: `yk info` and `yk cmd` over USB (BLE stays off until asked for).
     const yk_link_config_t link = {.board = "tikpal-r1", .app_slug = APP_SLUG, .app_version = APP_VERSION,
+                                   .wifi = true, .describe_wifi = describe_wifi,
                                    .layout = "yaykit-v1", .idle_seconds = 90, .on_command = on_command};
     ESP_ERROR_CHECK(yk_link_init(&link));
-    // 5. The card (before the library is read, so the sounds already on it play offline). The sync brings up the
-    //    Wi-Fi Yay set up, and only when the card lacks a sound.
-    if (!store_mount()) ESP_LOGW(TAG, "no TF card: the sounds cannot be kept");
-    sync_start();
+    // 5. No network on launch. The card adds to the built-in sounds when it is available.
+    sync_init();
 
     // 6. The screen; then confirm the image (the bootloader would roll back an app that never gets here).
     board_lock(-1);
